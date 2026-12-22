@@ -2,7 +2,9 @@
 
 use std::{collections::HashSet, ops::Range};
 
-use algebra::milnor_algebra::batch::{COL_MAP_DROP, SharedProducts, multiply_shared};
+use algebra::milnor_algebra::batch::{
+    COL_MAP_DROP, SharedProduct, SharedProducts, multiply_shared,
+};
 use maybe_rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
@@ -219,27 +221,100 @@ impl Resolution {
             })
             .collect();
 
-        let products: Vec<SharedProducts> = rows
+        let elements = rows_by_element(rows, first_row);
+        let products: Vec<SharedProducts> = elements
             .chunks(ROWS_PER_TASK)
             .collect::<Vec<_>>()
             .into_maybe_par_iter()
             .map(|chunk| {
                 let mut products = SharedProducts::new();
-                for (element, row) in with_operation(chunk) {
+                for (element, rows) in chunk {
                     let r = self.operations.basis(element.degree)[element.index as usize];
                     for block in &blocks[&element.generator] {
-                        products.push(
-                            element.degree + block.degree,
+                        products.push(SharedProduct {
                             r,
-                            block.terms.clone(),
-                            row - first_row,
-                            block.offset,
-                        );
+                            s_degree: block.degree,
+                            terms: block.terms.clone(),
+                            rows,
+                            out_offset: block.offset,
+                        });
                     }
                 }
                 products
             })
             .collect();
         (list.concat(), SharedProducts::concat(&products))
+    }
+}
+
+/// The elements with an operation among `rows`, each once, with the rows it is added to, counted
+/// from `first_row`. A row that would get an element twice gets nothing, and an element left
+/// with no row is dropped.
+///
+/// The same element is often added to many rows: the corrections of the generators of one
+/// bidegree have much in common. Its products are then computed once.
+fn rows_by_element(rows: &[(BasisElement, u32)], first_row: u32) -> Vec<(BasisElement, Vec<u32>)> {
+    let mut position: FxHashMap<(u32, i32, u32), usize> = FxHashMap::default();
+    let mut elements: Vec<(BasisElement, Vec<u32>)> = vec![];
+    for &(element, row) in rows.iter().filter(|(element, _)| element.degree > 0) {
+        let key = (element.generator, element.degree, element.index);
+        let i = *position.entry(key).or_insert_with(|| {
+            elements.push((element, vec![]));
+            elements.len() - 1
+        });
+        elements[i].1.push(row - first_row);
+    }
+    for (_, rows) in &mut elements {
+        rows.sort_unstable();
+        let mut kept = Vec::with_capacity(rows.len());
+        for &row in rows.iter() {
+            if kept.last() == Some(&row) {
+                kept.pop();
+            } else {
+                kept.push(row);
+            }
+        }
+        *rows = kept;
+    }
+    elements.retain(|(_, rows)| !rows.is_empty());
+    elements
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn element(generator: u32, index: u32) -> BasisElement {
+        BasisElement {
+            generator,
+            degree: 3,
+            index,
+        }
+    }
+
+    /// Rows are gathered per element, pairs in one row cancel, and copies are left out.
+    #[test]
+    fn rows_are_gathered() {
+        let unit = BasisElement {
+            generator: 0,
+            degree: 0,
+            index: 0,
+        };
+        let rows = [
+            (element(0, 1), 10),
+            (unit, 10),
+            (element(1, 0), 11),
+            (element(0, 1), 11),
+            (element(1, 0), 11),
+            (element(0, 1), 12),
+            (element(0, 1), 12),
+            (element(0, 1), 12),
+        ];
+        let gathered = rows_by_element(&rows, 10);
+        let pairs: Vec<_> = gathered
+            .iter()
+            .map(|(e, rows)| ((e.generator, e.index), rows.clone()))
+            .collect();
+        assert_eq!(pairs, [((0, 1), vec![0, 1, 2])]);
     }
 }

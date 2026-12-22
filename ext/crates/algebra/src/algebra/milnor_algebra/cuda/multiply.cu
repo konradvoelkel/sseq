@@ -48,11 +48,14 @@ __device__ __forceinline__ u32 seqno(const u32 *__restrict__ g, const u32 *__res
     return rank;
 }
 
-// XOR the term P(t) into its row: `output_bit` in `batch.rs`.
+// XOR the term P(t) into its row, or with `row_list` into each row of product `row_base`:
+// `output_bit` in `batch.rs`.
 __device__ __forceinline__ void emit(const u32 *__restrict__ g, const u32 *__restrict__ xi,
                                      u32 *out, const u32 *__restrict__ col_map, u32 col_map_len,
                                      u32 use_col_map, u64 t, u32 out_offset, u32 row_base,
-                                     u32 width, u32 num_limbs, u64 out_len) {
+                                     u32 width, u32 num_limbs, u64 out_len,
+                                     const u32 *__restrict__ row_start,
+                                     const u32 *__restrict__ row_list, u32 use_row_list) {
     u64 bit = (u64)out_offset + seqno(g, xi, t, width);
     if (use_col_map) {
         if (bit >= (u64)col_map_len) return;
@@ -64,9 +67,17 @@ __device__ __forceinline__ void emit(const u32 *__restrict__ g, const u32 *__res
     // buffer.
     u64 limb = bit / 32;
     if (limb >= (u64)num_limbs) return;
+    u32 mask = 1u << (u32)(bit % 32);
+    if (use_row_list) {
+        for (u32 k = row_start[row_base]; k < row_start[row_base + 1]; ++k) {
+            u64 word = (u64)row_list[k] + limb;
+            if (word < out_len) atomicXor(&out[word], mask);
+        }
+        return;
+    }
     u64 word = (u64)row_base + limb;
     if (word >= out_len) return;
-    atomicXor(&out[word], 1u << (u32)(bit % 32));
+    atomicXor(&out[word], mask);
 }
 
 // THE WALK. Interior cells x_ij (i, j >= 1) are filled one anti-diagonal d = i + j at a time, from
@@ -103,7 +114,7 @@ __device__ __forceinline__ void antidiag_body(
     const u32 *__restrict__ prod_out_offset, const u32 *__restrict__ g, const u32 *__restrict__ xi,
     u32 *out, const u32 *__restrict__ col_map, u32 col_map_len, u32 use_col_map, u32 num_items,
     u32 *counter, u32 width, u32 num_limbs, u64 out_len, const u32 *__restrict__ prod_list,
-    u32 num_prods) {
+    u32 num_prods, const u32 *__restrict__ row_list, u32 use_row_list) {
     constexpr u32 CELLS = N * (N - 1) / 2;
     u16 *base = smem + threadIdx.x;
 // Cell (i, j), i + j = d: diagonals 2..d-1 hold 1 + 2 + ... + (d - 2) cells before it.
@@ -165,7 +176,9 @@ __device__ __forceinline__ void antidiag_body(
                 }
                 u64 rbits = prod_r[p];
                 u64 sbits = pp[e];
-                row_base = prod_row_base[p];
+                // With a list of rows, `prod_row_base` holds where the rows of each product start
+                // in it, and the queue carries the product.
+                row_base = use_row_list ? p : prod_row_base[p];
                 out_offset = prod_out_offset[p];
                 item = atomicAdd(counter, 1u);
                 // Lengths and the product's degree, sum of e_k (2^(k+1) - 1) over both factors.
@@ -274,7 +287,7 @@ __device__ __forceinline__ void antidiag_body(
         u32 cnt = *wq_cnt;
         if (cnt >= 32u) {
             emit(g, xi, out, col_map, col_map_len, use_col_map, wq_t[lane], wq_oo[lane],
-                 wq_rb[lane], width, num_limbs, out_len);
+                 wq_rb[lane], width, num_limbs, out_len, prod_row_base, row_list, use_row_list);
             u32 rest = cnt - 32u;
             bool mv = lane < rest;
             u64 tt = 0;
@@ -299,7 +312,7 @@ __device__ __forceinline__ void antidiag_body(
         u32 cnt = *wq_cnt;
         if (lane < cnt)
             emit(g, xi, out, col_map, col_map_len, use_col_map, wq_t[lane], wq_oo[lane],
-                 wq_rb[lane], width, num_limbs, out_len);
+                 wq_rb[lane], width, num_limbs, out_len, prod_row_base, row_list, use_row_list);
     }
 #undef QUEUE
 #undef CELL
@@ -321,10 +334,10 @@ __device__ __forceinline__ void antidiag_body(
         const u32 *__restrict__ g, const u32 *__restrict__ xi, u32 *out,                           \
         const u32 *__restrict__ col_map, u32 col_map_len, u32 use_col_map, u32 num_items,          \
         u32 *counter, u32 width, u32 num_limbs, u64 out_len, const u32 *__restrict__ prod_list,    \
-        u32 num_prods) {                                                                           \
+        u32 num_prods, const u32 *__restrict__ row_list, u32 use_row_list) {                       \
         antidiag_body<NN>(pp, term_gei, term_prod, prod_r, prod_row_base, prod_out_offset, g, xi,  \
                           out, col_map, col_map_len, use_col_map, num_items, counter, width,       \
-                          num_limbs, out_len, prod_list, num_prods);                               \
+                          num_limbs, out_len, prod_list, num_prods, row_list, use_row_list);       \
     }
 
 ANTIDIAG_ENTRY(6)

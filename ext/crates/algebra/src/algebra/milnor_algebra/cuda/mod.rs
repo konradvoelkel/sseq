@@ -390,9 +390,13 @@ impl Device {
         let tables = self.tables(algebra, products.max_degree, products.max_degree)?;
         let stream = self.ctx.per_thread_stream();
 
-        let largest_group = products.by_width.iter().map(|g| g.r.len()).max();
+        let largest_group = products
+            .by_width
+            .iter()
+            .map(|g| g.r.len() * SHARED_PRODUCT_BYTES + g.rows.len() * size_of::<u32>())
+            .max();
         let need = size_of::<u32>() * (len + terms.len() + col_map.map_or(0, <[u32]>::len))
-            + largest_group.unwrap_or(0) * SHARED_PRODUCT_BYTES;
+            + largest_group.unwrap_or(0);
         let block = self.with_memory(need, &stream, || {
             let col_map_dev = stream
                 .clone_htod(col_map.unwrap_or(&[0]))
@@ -589,6 +593,7 @@ impl Launch<'_> {
                     prod_row_base: stream.clone_htod(&a.prod_row_base).context(upload)?,
                     prod_out_offset: stream.clone_htod(&a.prod_out_offset).context(upload)?,
                     prod_list: None,
+                    row_list: None,
                     num_items,
                 };
                 target.launch(kernel, &term_gei, &items)?;
@@ -607,6 +612,9 @@ struct Items {
     prod_out_offset: CudaSlice<u32>,
     /// Where the terms of each product start in a shared list.
     prod_list: Option<CudaSlice<u32>>,
+    /// The first limb of each row of every product. With it, `prod_row_base` holds where the rows
+    /// of each product start in it, and where those of the last one end.
+    row_list: Option<CudaSlice<u32>>,
     num_items: u32,
 }
 
@@ -673,6 +681,9 @@ impl<'a> Target<'a> {
         // The kernel reads `prod_list` only if there are shared products.
         let prod_list = items.prod_list.as_ref().unwrap_or(&items.prod_row_base);
         let num_shared = items.prod_list.as_ref().map_or(0, |list| list.len() as u32);
+        // The kernel reads `row_list` only if it is told to.
+        let row_list = items.row_list.as_ref().unwrap_or(&items.prod_row_base);
+        let use_row_list = u32::from(items.row_list.is_some());
         let mut builder = self.stream.launch_builder(&kernel.function);
         builder
             .arg(&t.pp)
@@ -693,10 +704,12 @@ impl<'a> Target<'a> {
             .arg(&num_limbs)
             .arg(&out_len)
             .arg(prod_list)
-            .arg(&num_shared);
+            .arg(&num_shared)
+            .arg(row_list)
+            .arg(&use_row_list);
         // SAFETY: the arguments match the kernel's parameters in order and type, and every array
         // is as long as the kernel indexes it: items and products by construction (the ranges of
-        // shared products are checked in `launch_shared`), `out` checked against `out_len` and
+        // shared products are checked in `batch::multiply_shared`, and `row_list` holds the rows of each product), `out` checked against `out_len` and
         // `num_limbs`, `pp` by the basis covering every term's degree, `g` and `xi` by the seqno
         // tables covering every product's.
         unsafe { builder.launch(cfg) }.with_context(|| format!("launching {:?}", cfg.grid_dim))?;
@@ -721,7 +734,18 @@ impl<'a> Target<'a> {
         if num_items == 0 {
             return Ok(());
         }
-        let row_base: Vec<u32> = group.row[chunk.clone()]
+        let first_row = match chunk.start {
+            0 => 0,
+            i => group.row_ends[i - 1],
+        };
+        let mut row_start = vec![0];
+        row_start.extend(
+            group.row_ends[chunk.clone()]
+                .iter()
+                .map(|&end| end - first_row),
+        );
+        let last_row = group.row_ends[chunk.end - 1];
+        let row_list: Vec<u32> = group.rows[first_row as usize..last_row as usize]
             .iter()
             .map(|&row| row * self.num_limbs as u32)
             .collect();
@@ -732,7 +756,7 @@ impl<'a> Target<'a> {
                 .stream
                 .clone_htod(&group.r[chunk.clone()])
                 .context(upload)?,
-            prod_row_base: self.stream.clone_htod(&row_base).context(upload)?,
+            prod_row_base: self.stream.clone_htod(&row_start).context(upload)?,
             prod_out_offset: self
                 .stream
                 .clone_htod(&group.out_offset[chunk.clone()])
@@ -742,6 +766,7 @@ impl<'a> Target<'a> {
                     .clone_htod(&group.term_start[chunk])
                     .context(upload)?,
             ),
+            row_list: Some(self.stream.clone_htod(&row_list).context(upload)?),
             num_items,
         };
         self.launch(kernel, terms, &items)
@@ -1038,6 +1063,32 @@ mod tests {
         for (degree, rows, blocks) in [(40, 50, 4), (130, 40, 3), (300, 12, 2)] {
             let (products, width) = random_batch(&algebra, &mut rng, degree, rows, blocks);
             check(&algebra, width, None, rows, &products);
+        }
+    }
+
+    /// Products that differ only in their rows, sent once with the list of rows.
+    #[test]
+    fn device_rows_share_products() {
+        let max_degree = 160;
+        let algebra = algebra(max_degree);
+        let mut rng = TestRng::new(9);
+        let (products, width) = random_batch(&algebra, &mut rng, max_degree, 24, 3);
+        let copies = copy_to_rows(&products, 24);
+        let (terms, merged) = merge_rows(&algebra, max_degree, &copies);
+        let kept: Vec<u32> = (0..width as u32)
+            .map(|c| if c % 2 == 0 { c / 2 } else { COL_MAP_DROP })
+            .collect();
+        for (num_cols, col_map) in [(width, None), (width.div_ceil(2), Some(&kept[..]))] {
+            let want = cpu_multiply_batch(&algebra, num_cols, col_map, 24, &copies);
+            let before = LAUNCHES.load(Ordering::Relaxed);
+            let got = device_or_fail()
+                .run_shared(&algebra, num_cols, col_map, 24, &terms, &merged)
+                .unwrap();
+            assert!(
+                LAUNCHES.load(Ordering::Relaxed) > before,
+                "nothing was launched"
+            );
+            assert_eq!(got, want);
         }
     }
 
