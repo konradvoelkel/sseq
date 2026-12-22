@@ -19,7 +19,7 @@
 
 use std::{
     borrow::Cow,
-    ops::RangeInclusive,
+    ops::Range,
     sync::{
         Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -37,14 +37,14 @@ use cudarc::{
 
 use super::{
     MilnorAlgebra, PPart,
-    batch::{BatchOutput, BatchProduct, LimbBlock, SharedProducts, num_limbs},
+    batch::{
+        BatchOutput, BatchProduct, LimbBlock, ProductArrays, SharedProducts, WIDTHS, num_limbs,
+        width_for_degree,
+    },
 };
 use crate::algebra::Algebra;
 
 const SRC: &str = include_str!("multiply.cu");
-
-/// Walk widths the kernel is instantiated for: `multiply_antidiag_6` to `_10`.
-const WIDTHS: RangeInclusive<usize> = 6..=PPart::MAX_LEN;
 
 /// Threads per block. Measured on an H200 against 64 and 128.
 const THREADS: u32 = 96;
@@ -59,6 +59,13 @@ const BLOCK_BYTES: usize = 1 << 30;
 /// Bytes of per-item arrays one kernel launch uploads.
 const ARRAYS_BYTES: usize = 1 << 30;
 
+/// Items one launch of products with shared lists may have. Every thread takes one number past the
+/// last item from the `u32` counter, which this leaves room for.
+const SHARED_ITEMS: u64 = 1 << 31;
+
+/// Device bytes a product with a shared list takes: an entry in each array of [`Items`].
+const SHARED_PRODUCT_BYTES: usize = 4 * size_of::<u32>() + size_of::<u64>();
+
 /// Device memory the launch budget leaves to the tables, `fp` and anything else on the card.
 const RESERVED_BYTES: usize = 6 << 30;
 
@@ -68,15 +75,6 @@ pub static LAUNCHES: AtomicU64 = AtomicU64::new(0);
 
 /// Batches that failed on the device and were recomputed on the CPU, process-wide.
 pub static FAILURES: AtomicU64 = AtomicU64::new(0);
-
-/// The walk width of a product of `degree`: the number of $\xi_i$ that can occur, at least 6.
-fn width_for_degree(degree: i32) -> usize {
-    let mut n = 0;
-    while n < PPart::MAX_LEN && (1i64 << (n + 1)) - 1 <= i64::from(degree) {
-        n += 1;
-    }
-    n.max(*WIDTHS.start())
-}
 
 /// Shared memory of one block of the width-`n` kernel: the walk state (`STATE_BYTES`) and a
 /// queue of 64 terms per warp (`QCAP`) with its count.
@@ -104,6 +102,23 @@ pub(super) fn multiply_batch(
     }
     let device = device()?;
     Some(device.run(algebra, num_cols, col_map, num_rows, products))
+}
+
+/// Evaluate products with shared lists on the device, or `None` if they should run on the CPU, as
+/// [`multiply_batch`].
+pub(super) fn multiply_shared(
+    algebra: &MilnorAlgebra,
+    num_cols: usize,
+    col_map: Option<&[u32]>,
+    num_rows: usize,
+    terms: &[u32],
+    products: &SharedProducts,
+) -> Option<anyhow::Result<BatchOutput>> {
+    if !super::batch::batch_applicable(algebra) || products.num_terms() <= CPU_TERMS {
+        return None;
+    }
+    let device = device()?;
+    Some(device.run_shared(algebra, num_cols, col_map, num_rows, terms, products))
 }
 
 /// Whether a device was found (opening it on first use).
@@ -324,8 +339,7 @@ impl Device {
             products,
             r_bits: &r_bits,
             col_map: &col_map_dev,
-            col_map_len: col_map.map_or(0, |m| m.len() as u32),
-            use_col_map: u32::from(col_map.is_some()),
+            col_map_len: col_map.map(<[u32]>::len),
             num_limbs,
         };
 
@@ -338,7 +352,7 @@ impl Device {
                 let p = &products[i];
                 groups[width_for_degree(p.r_degree + p.s_degree) - WIDTHS.start()].push(i);
             }
-            let chunks: Vec<Vec<std::ops::Range<usize>>> = groups
+            let chunks: Vec<Vec<Range<usize>>> = groups
                 .iter()
                 .map(|g| array_chunks(g.iter().map(|&i| products[i].term_indices.len())))
                 .collect();
@@ -351,114 +365,84 @@ impl Device {
             let need =
                 block_len * size_of::<u32>() + max_chunk + size_of_val(col_map.unwrap_or(&[]));
 
-            let result = {
-                let _permit = self.budget.acquire(need);
+            let block = self.with_memory(need, &stream, || {
                 launch.block(row0, block_len, &groups, &chunks)
-            };
-            let result = match result {
-                Err(e) if is_out_of_memory(&e) => {
-                    eprintln!(
-                        "[milnor_cuda] out of device memory on a {:.2} GB block; retrying with \
-                         the device to itself",
-                        need as f64 / 1e9
-                    );
-                    let _ = stream.synchronize();
-                    let _permit = self.budget.acquire_all();
-                    trim_memory_pool(&self.ctx);
-                    launch.block(row0, block_len, &groups, &chunks)
-                }
-                r => r,
-            };
-            blocks.push(Box::new(result?));
+            })?;
+            blocks.push(Box::new(block));
         }
         Ok(BatchOutput::from_blocks(blocks, num_limbs))
     }
-}
 
-/// See [`multiply_shared`](super::batch::multiply_shared).
-pub(super) fn multiply_shared(
-    algebra: &MilnorAlgebra,
-    max_degree: i32,
-    num_cols: usize,
-    col_map: Option<&[u32]>,
-    num_rows: usize,
-    lists: &[u32],
-    products: &[SharedProducts],
-) -> anyhow::Result<BatchOutput> {
-    let device = device().context("no device")?;
-    let num_limbs = num_limbs(num_cols);
-    let tables = device.tables(algebra, max_degree, max_degree)?;
-    let stream = device.ctx.per_thread_stream();
-    let len = num_rows * num_limbs;
-    let bytes = 4 * (len + lists.len() + col_map.map_or(0, <[u32]>::len))
-        + products.iter().map(|p| 28 * p.r.len()).sum::<usize>();
-    let _permit = device.budget.acquire(bytes);
-    let map = stream.clone_htod(col_map.unwrap_or(&[0]))?;
-    let lists = stream.clone_htod(lists)?;
-    let mut out = stream.alloc_zeros::<u32>(len.max(1))?;
-    let mut counter = stream.alloc_zeros::<u32>(1)?;
-    let limbs = num_limbs as u32;
-    let out_len = len as u64;
-    for p in products {
-        // Launches of at most 2^31 items, each counting its items from 0.
-        let mut a = 0;
-        while a < p.r.len() {
-            let mut start = Vec::with_capacity(p.r.len() - a);
-            let mut items = 0u32;
-            let mut b = a;
-            while b < p.r.len() && (b == a || items + p.len[b] <= 1 << 31) {
-                start.push(items);
-                items += p.len[b];
-                b += 1;
+    /// Evaluate products with shared lists, into one block.
+    fn run_shared(
+        &'static self,
+        algebra: &MilnorAlgebra,
+        num_cols: usize,
+        col_map: Option<&[u32]>,
+        num_rows: usize,
+        terms: &[u32],
+        products: &SharedProducts,
+    ) -> anyhow::Result<BatchOutput> {
+        let num_limbs = num_limbs(num_cols);
+        let len = num_rows * num_limbs;
+        // The kernel takes the first limb of a row as a `u32`.
+        u32::try_from(len).context("the output has 2^32 limbs")?;
+        let tables = self.tables(algebra, products.max_degree, products.max_degree)?;
+        let stream = self.ctx.per_thread_stream();
+
+        let largest_group = products.by_width.iter().map(|g| g.r.len()).max();
+        let need = size_of::<u32>() * (len + terms.len() + col_map.map_or(0, <[u32]>::len))
+            + largest_group.unwrap_or(0) * SHARED_PRODUCT_BYTES;
+        let block = self.with_memory(need, &stream, || {
+            let col_map_dev = stream
+                .clone_htod(col_map.unwrap_or(&[0]))
+                .context("uploading the column map")?;
+            let terms = stream.clone_htod(terms).context("uploading the terms")?;
+            let mut target = Target::new(
+                &stream,
+                &tables,
+                &col_map_dev,
+                col_map.map(<[u32]>::len),
+                num_limbs,
+                len,
+            )?;
+            for (kernel, group) in self.kernels.iter().zip(&products.by_width) {
+                for chunk in item_chunks(&group.term_count) {
+                    target.launch_shared(kernel, &terms, group, chunk)?;
+                }
             }
-            let kernel = &device.kernels[width_for_degree(p.min_degree) - WIDTHS.start()];
-            let start = stream.clone_htod(&start)?;
-            let r = stream.clone_htod(&p.r[a..b])?;
-            let base: Vec<u32> = p.row[a..b].iter().map(|&x| x * limbs).collect();
-            let base = stream.clone_htod(&base)?;
-            let offset = stream.clone_htod(&p.offset[a..b])?;
-            let list = stream.clone_htod(&p.list[a..b])?;
-            stream.memset_zeros(&mut counter)?;
-            let cfg = LaunchConfig {
-                grid_dim: (kernel.grid.min(items.div_ceil(THREADS)).max(1), 1, 1),
-                block_dim: (THREADS, 1, 1),
-                shared_mem_bytes: kernel.shared_bytes as u32,
-            };
-            let map_len = col_map.map_or(0, <[u32]>::len) as u32;
-            let use_map = u32::from(col_map.is_some());
-            let num_prods = (b - a) as u32;
-            let mut builder = stream.launch_builder(&kernel.function);
-            builder
-                .arg(&tables.pp)
-                .arg(&lists)
-                .arg(&start)
-                .arg(&r)
-                .arg(&base)
-                .arg(&offset)
-                .arg(&tables.g)
-                .arg(&tables.xi)
-                .arg(&mut out)
-                .arg(&map)
-                .arg(&map_len)
-                .arg(&use_map)
-                .arg(&items)
-                .arg(&mut counter)
-                .arg(&tables.width)
-                .arg(&limbs)
-                .arg(&out_len)
-                .arg(&list)
-                .arg(&num_prods);
-            // SAFETY: as in `Launch::block`; the caller's lists cover every product's range.
-            unsafe { builder.launch(cfg) }?;
-            LAUNCHES.fetch_add(1, Ordering::Relaxed);
-            a = b;
+            target.read_back(&self.pinned)
+        })?;
+        Ok(BatchOutput::from_blocks(vec![Box::new(block)], num_limbs))
+    }
+
+    /// Run `f` once `need` bytes of the budget are free, and once more with the device to itself
+    /// if it runs out of memory.
+    fn with_memory<T>(
+        &self,
+        need: usize,
+        stream: &CudaStream,
+        f: impl Fn() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let result = {
+            let _permit = self.budget.acquire(need);
+            f()
+        };
+        match result {
+            Err(e) if is_out_of_memory(&e) => {
+                eprintln!(
+                    "[milnor_cuda] out of device memory on a {:.2} GB block; retrying with the \
+                     device to itself",
+                    need as f64 / 1e9
+                );
+                let _ = stream.synchronize();
+                let _permit = self.budget.acquire_all();
+                trim_memory_pool(&self.ctx);
+                f()
+            }
+            result => result,
         }
     }
-    let mut host = device.pinned.take(len)?;
-    let dst = &mut host.buf.as_mut().unwrap().0.as_mut_slice()?[..len];
-    stream.memcpy_dtoh(&out.slice(..len), dst)?;
-    stream.synchronize()?;
-    Ok(BatchOutput::from_blocks(vec![Box::new(host)], num_limbs))
 }
 
 /// The Milnor basis and the seqno tables, on the device.
@@ -518,8 +502,8 @@ struct Launch<'a> {
     products: &'a [BatchProduct],
     r_bits: &'a [u64],
     col_map: &'a CudaSlice<u32>,
-    col_map_len: u32,
-    use_col_map: u32,
+    /// `None` if there is no column map.
+    col_map_len: Option<usize>,
     num_limbs: usize,
 }
 
@@ -579,20 +563,18 @@ impl Launch<'_> {
         row0: usize,
         len: usize,
         groups: &[Vec<usize>],
-        chunks: &[Vec<std::ops::Range<usize>>],
+        chunks: &[Vec<Range<usize>>],
     ) -> anyhow::Result<Pinned> {
         let stream = self.stream;
-        let t = self.tables;
-        let mut out = stream
-            .alloc_zeros::<u32>(len.max(1))
-            .context("allocating the output")?;
-        let mut counter = stream
-            .alloc_zeros::<u32>(1)
-            .context("allocating the counter")?;
-        let num_limbs = self.num_limbs as u32;
-        let out_len = len as u64;
-        for (gi, (group, chunks)) in groups.iter().zip(chunks).enumerate() {
-            let kernel = &self.device.kernels[gi];
+        let mut target = Target::new(
+            stream,
+            self.tables,
+            self.col_map,
+            self.col_map_len,
+            self.num_limbs,
+            len,
+        )?;
+        for (kernel, (group, chunks)) in self.device.kernels.iter().zip(groups.iter().zip(chunks)) {
             for chunk in chunks {
                 let a = self.arrays(&group[chunk.clone()], row0)?;
                 let num_items = a.term_gei.len() as u32;
@@ -601,60 +583,202 @@ impl Launch<'_> {
                 }
                 let upload = "uploading the arrays";
                 let term_gei = stream.clone_htod(&a.term_gei).context(upload)?;
-                let term_prod = stream.clone_htod(&a.term_prod).context(upload)?;
-                let prod_r = stream.clone_htod(&a.prod_r).context(upload)?;
-                let prod_row_base = stream.clone_htod(&a.prod_row_base).context(upload)?;
-                let prod_out_offset = stream.clone_htod(&a.prod_out_offset).context(upload)?;
-                stream.memset_zeros(&mut counter).context(upload)?;
-                let cfg = LaunchConfig {
-                    grid_dim: (kernel.grid.min(num_items.div_ceil(THREADS)), 1, 1),
-                    block_dim: (THREADS, 1, 1),
-                    shared_mem_bytes: kernel.shared_bytes as u32,
+                let items = Items {
+                    term_prod: stream.clone_htod(&a.term_prod).context(upload)?,
+                    prod_r: stream.clone_htod(&a.prod_r).context(upload)?,
+                    prod_row_base: stream.clone_htod(&a.prod_row_base).context(upload)?,
+                    prod_out_offset: stream.clone_htod(&a.prod_out_offset).context(upload)?,
+                    prod_list: None,
+                    num_items,
                 };
-                let mut builder = stream.launch_builder(&kernel.function);
-                builder
-                    .arg(&t.pp)
-                    .arg(&term_gei)
-                    .arg(&term_prod)
-                    .arg(&prod_r)
-                    .arg(&prod_row_base)
-                    .arg(&prod_out_offset)
-                    .arg(&t.g)
-                    .arg(&t.xi)
-                    .arg(&mut out)
-                    .arg(self.col_map)
-                    .arg(&self.col_map_len)
-                    .arg(&self.use_col_map)
-                    .arg(&num_items)
-                    .arg(&mut counter)
-                    .arg(&t.width)
-                    .arg(&num_limbs)
-                    .arg(&out_len)
-                    .arg(&prod_row_base)
-                    .arg(&0u32);
-                // SAFETY: the arguments match the kernel's parameters in order and type, and every
-                // array is as long as the kernel indexes it: items and products by construction,
-                // `out` checked against `out_len` and `num_limbs`, `pp` by the basis covering
-                // every term's degree, `g` and `xi` by the seqno tables covering every product's.
-                unsafe { builder.launch(cfg) }
-                    .with_context(|| format!("launching {:?}", cfg.grid_dim))?;
-                LAUNCHES.fetch_add(1, Ordering::Relaxed);
+                target.launch(kernel, &term_gei, &items)?;
             }
         }
-        let mut host = self
-            .device
-            .pinned
-            .take(len)
+        target.read_back(&self.device.pinned)
+    }
+}
+
+/// The per-item and per-product arrays of one kernel launch, on the device.
+struct Items {
+    /// The product of each item or, with `prod_list`, the first item of each product.
+    term_prod: CudaSlice<u32>,
+    prod_r: CudaSlice<u64>,
+    prod_row_base: CudaSlice<u32>,
+    prod_out_offset: CudaSlice<u32>,
+    /// Where the terms of each product start in a shared list.
+    prod_list: Option<CudaSlice<u32>>,
+    num_items: u32,
+}
+
+/// One block of output on the device, and what every launch into it shares.
+struct Target<'a> {
+    stream: &'a Arc<CudaStream>,
+    tables: &'a Tables,
+    col_map: &'a CudaSlice<u32>,
+    col_map_len: Option<usize>,
+    num_limbs: usize,
+    out: CudaSlice<u32>,
+    /// The next item, from which the threads of a launch help themselves.
+    counter: CudaSlice<u32>,
+    len: usize,
+}
+
+impl<'a> Target<'a> {
+    /// A block of `len` zero limbs. `col_map_len` is `None` if there is no column map; `col_map`
+    /// is then not read.
+    fn new(
+        stream: &'a Arc<CudaStream>,
+        tables: &'a Tables,
+        col_map: &'a CudaSlice<u32>,
+        col_map_len: Option<usize>,
+        num_limbs: usize,
+        len: usize,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            stream,
+            tables,
+            col_map,
+            col_map_len,
+            num_limbs,
+            out: stream
+                .alloc_zeros::<u32>(len.max(1))
+                .context("allocating the output")?,
+            counter: stream
+                .alloc_zeros::<u32>(1)
+                .context("allocating the counter")?,
+            len,
+        })
+    }
+
+    /// Add the products of `items`, whose terms are `term_gei`.
+    fn launch(
+        &mut self,
+        kernel: &Kernel,
+        term_gei: &CudaSlice<u32>,
+        items: &Items,
+    ) -> anyhow::Result<()> {
+        self.stream
+            .memset_zeros(&mut self.counter)
+            .context("resetting the counter")?;
+        let cfg = LaunchConfig {
+            grid_dim: (kernel.grid.min(items.num_items.div_ceil(THREADS)), 1, 1),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: kernel.shared_bytes as u32,
+        };
+        let t = self.tables;
+        let col_map_len = self.col_map_len.unwrap_or(0) as u32;
+        let use_col_map = u32::from(self.col_map_len.is_some());
+        let num_limbs = self.num_limbs as u32;
+        let out_len = self.len as u64;
+        // The kernel reads `prod_list` only if there are shared products.
+        let prod_list = items.prod_list.as_ref().unwrap_or(&items.prod_row_base);
+        let num_shared = items.prod_list.as_ref().map_or(0, |list| list.len() as u32);
+        let mut builder = self.stream.launch_builder(&kernel.function);
+        builder
+            .arg(&t.pp)
+            .arg(term_gei)
+            .arg(&items.term_prod)
+            .arg(&items.prod_r)
+            .arg(&items.prod_row_base)
+            .arg(&items.prod_out_offset)
+            .arg(&t.g)
+            .arg(&t.xi)
+            .arg(&mut self.out)
+            .arg(self.col_map)
+            .arg(&col_map_len)
+            .arg(&use_col_map)
+            .arg(&items.num_items)
+            .arg(&mut self.counter)
+            .arg(&t.width)
+            .arg(&num_limbs)
+            .arg(&out_len)
+            .arg(prod_list)
+            .arg(&num_shared);
+        // SAFETY: the arguments match the kernel's parameters in order and type, and every array
+        // is as long as the kernel indexes it: items and products by construction (the ranges of
+        // shared products are checked in `launch_shared`), `out` checked against `out_len` and
+        // `num_limbs`, `pp` by the basis covering every term's degree, `g` and `xi` by the seqno
+        // tables covering every product's.
+        unsafe { builder.launch(cfg) }.with_context(|| format!("launching {:?}", cfg.grid_dim))?;
+        LAUNCHES.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Add the products `chunk` of `group`, whose lists are ranges of `terms`.
+    fn launch_shared(
+        &mut self,
+        kernel: &Kernel,
+        terms: &CudaSlice<u32>,
+        group: &ProductArrays,
+        chunk: Range<usize>,
+    ) -> anyhow::Result<()> {
+        let mut num_items = 0;
+        let mut first_item = Vec::with_capacity(chunk.len());
+        for i in chunk.clone() {
+            first_item.push(num_items);
+            num_items += group.term_count[i];
+        }
+        if num_items == 0 {
+            return Ok(());
+        }
+        let row_base: Vec<u32> = group.row[chunk.clone()]
+            .iter()
+            .map(|&row| row * self.num_limbs as u32)
+            .collect();
+        let upload = "uploading the products";
+        let items = Items {
+            term_prod: self.stream.clone_htod(&first_item).context(upload)?,
+            prod_r: self
+                .stream
+                .clone_htod(&group.r[chunk.clone()])
+                .context(upload)?,
+            prod_row_base: self.stream.clone_htod(&row_base).context(upload)?,
+            prod_out_offset: self
+                .stream
+                .clone_htod(&group.out_offset[chunk.clone()])
+                .context(upload)?,
+            prod_list: Some(
+                self.stream
+                    .clone_htod(&group.term_start[chunk])
+                    .context(upload)?,
+            ),
+            num_items,
+        };
+        self.launch(kernel, terms, &items)
+    }
+
+    /// Copy the block to page-locked host memory.
+    fn read_back(self, pool: &'static PinnedPool) -> anyhow::Result<Pinned> {
+        let mut host = pool
+            .take(self.len)
             .context("allocating page-locked memory")?;
         // Exactly `len` limbs: the copy takes its size from the destination, and a pooled
         // buffer may be longer than this block.
-        let dst = &mut host.buf.as_mut().unwrap().0.as_mut_slice()?[..len];
-        stream
-            .memcpy_dtoh(&out.slice(..len), dst)
+        let dst = &mut host.buf.as_mut().unwrap().0.as_mut_slice()?[..self.len];
+        self.stream
+            .memcpy_dtoh(&self.out.slice(..self.len), dst)
             .context("reading the output back")?;
-        stream.synchronize().context("completing the block")?;
+        self.stream.synchronize().context("completing the block")?;
         Ok(host)
     }
+}
+
+/// Cut products with the given term counts into consecutive chunks of at most [`SHARED_ITEMS`]
+/// items, at least one product each.
+fn item_chunks(term_count: &[u32]) -> Vec<Range<usize>> {
+    let mut chunks = Vec::new();
+    let (mut start, mut items) = (0, 0u64);
+    for (i, &n) in term_count.iter().enumerate() {
+        if i > start && items + u64::from(n) > SHARED_ITEMS {
+            chunks.push(start..i);
+            (start, items) = (i, 0);
+        }
+        items += u64::from(n);
+    }
+    if start < term_count.len() {
+        chunks.push(start..term_count.len());
+    }
+    chunks
 }
 
 /// Split the products, sorted by row, into blocks of whole rows whose output fits
@@ -680,7 +804,7 @@ fn row_blocks(
 
 /// Cut products with the given term counts into consecutive chunks whose arrays fit
 /// [`ARRAYS_BYTES`] and whose items fit a `u32`, at least one product each.
-fn array_chunks(terms: impl Iterator<Item = usize>) -> Vec<std::ops::Range<usize>> {
+fn array_chunks(terms: impl Iterator<Item = usize>) -> Vec<Range<usize>> {
     let mut chunks = Vec::new();
     let (mut start, mut bytes, mut items, mut n) = (0, 0, 0, 0);
     for t in terms {
@@ -892,6 +1016,18 @@ mod tests {
         );
         let want = cpu_multiply_batch(algebra, num_cols, col_map, num_rows, products);
         assert_eq!(got, want);
+
+        let before = LAUNCHES.load(Ordering::Relaxed);
+        let max_degree = products.iter().map(|p| p.r_degree + p.s_degree).max();
+        let (terms, shared) = share(algebra, max_degree.unwrap(), products);
+        let got = device_or_fail()
+            .run_shared(algebra, num_cols, col_map, num_rows, &terms, &shared)
+            .unwrap();
+        assert!(
+            LAUNCHES.load(Ordering::Relaxed) > before,
+            "nothing was launched"
+        );
+        assert_eq!(got, want, "with shared lists");
     }
 
     #[test]
@@ -967,5 +1103,26 @@ mod tests {
         // One product larger than the budget still runs, alone.
         let chunks = array_chunks([ARRAYS_BYTES, 1].into_iter());
         assert_eq!(chunks, vec![0..1, 1..2]);
+    }
+
+    /// Lists that serve several products, in products of every walk width.
+    #[test]
+    fn device_matches_cpu_shared_lists() {
+        let algebra = algebra(300);
+        let mut rng = TestRng::new(12);
+        for (degree, rows, blocks) in [(60, 20, 2), (160, 6, 2), (300, 1, 1)] {
+            let (products, width) = random_batch(&algebra, &mut rng, degree, rows, blocks);
+            let products = repeat_lists(&algebra, &mut rng, &products);
+            check(&algebra, width, None, rows, &products);
+        }
+    }
+
+    #[test]
+    fn item_chunks_respect_the_bound() {
+        let half = (SHARED_ITEMS / 2) as u32;
+        assert_eq!(item_chunks(&[half, half, 1, half]), vec![0..2, 2..4]);
+        // One product larger than the bound still runs, alone.
+        assert_eq!(item_chunks(&[1, u32::MAX, 1]), vec![0..1, 1..2, 2..3]);
+        assert!(item_chunks(&[]).is_empty());
     }
 }

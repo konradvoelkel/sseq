@@ -11,7 +11,12 @@
 //! Only the classical algebra at `p = 2` with trivial profile is supported: the terms are ranked
 //! with [`SeqnoTables`](super::SeqnoTables), which exist exactly there.
 
-use std::sync::Arc;
+use std::{
+    ops::{Range, RangeInclusive},
+    sync::Arc,
+};
+
+use maybe_rayon::prelude::*;
 
 use super::{MilnorAlgebra, PPart, antidiagonal};
 use crate::algebra::Algebra;
@@ -239,41 +244,218 @@ pub fn multiply_batch(
     cpu_multiply_batch(algebra, num_cols, col_map, num_rows, products)
 }
 
-/// Products `Sq(R) * s` whose right factors are ranges of a shared list, as parallel arrays.
-///
-/// All product degrees must lie in one range `2^n - 1 .. 2^(n+1) - 1` (or below 127), and
-/// `min_degree` be one of them.
-#[derive(Default)]
-pub struct SharedProducts {
-    pub min_degree: i32,
-    /// `R`, as the bits of its [`PPart`].
-    pub r: Vec<u64>,
-    /// Start and length of the terms in the list.
-    pub list: Vec<u32>,
-    pub len: Vec<u32>,
-    pub row: Vec<u32>,
-    pub offset: Vec<u32>,
+/// Walk widths the kernel is instantiated for: `multiply_antidiag_6` to `_10`.
+pub(super) const WIDTHS: RangeInclusive<usize> = 6..=PPart::MAX_LEN;
+
+/// The walk width of a product of `degree`: the number of $\xi_i$ that can occur, at least the
+/// smallest of [`WIDTHS`].
+pub(super) fn width_for_degree(degree: i32) -> usize {
+    let mut n = 0;
+    while n < PPart::MAX_LEN && (1i64 << (n + 1)) - 1 <= i64::from(degree) {
+        n += 1;
+    }
+    n.max(*WIDTHS.start())
 }
 
-/// [`multiply_batch`] on the GPU, with every list of terms uploaded only once. `lists` holds basis
-/// elements numbered through all degrees, that is index plus the dimensions of all lower degrees.
-#[cfg(feature = "gpu")]
-pub fn multiply_shared(
+/// The number of basis elements below each degree up to `max_degree`, followed by their total.
+///
+/// Adding entry `d` to the index of a basis element of degree `d` numbers the basis through all
+/// degrees, which is how [`multiply_shared`] names its terms.
+pub fn basis_starts(algebra: &MilnorAlgebra, max_degree: i32) -> Vec<u32> {
+    let mut start = 0u32;
+    let mut starts = vec![0];
+    for degree in 0..=max_degree {
+        start = u32::try_from(algebra.dimension(degree))
+            .ok()
+            .and_then(|dim| start.checked_add(dim))
+            .expect("the basis has 2^32 elements");
+        starts.push(start);
+    }
+    starts
+}
+
+/// Products `Sq(R) · s` whose right factors are ranges of one list of terms, for
+/// [`multiply_shared`].
+///
+/// This describes the same thing as a list of [`BatchProduct`]s, for batches in which each `s` is
+/// multiplied by many operations: a product takes a few words, whatever the length of `s`.
+#[derive(Clone, Debug, Default)]
+pub struct SharedProducts {
+    /// The products by walk width, starting from the first of [`WIDTHS`].
+    pub(super) by_width: [ProductArrays; *WIDTHS.end() - *WIDTHS.start() + 1],
+    /// The largest degree of a product.
+    pub(super) max_degree: i32,
+    /// The least length of the list of terms, and the least number of rows, that the products fit.
+    terms_end: u32,
+    rows_end: u32,
+}
+
+/// Products of one walk width, as the parallel arrays the device reads.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ProductArrays {
+    /// `R`, as [`PPart::bits`].
+    pub(super) r: Vec<u64>,
+    /// Where the terms of `s` start in the list, and how many there are.
+    pub(super) term_start: Vec<u32>,
+    pub(super) term_count: Vec<u32>,
+    pub(super) row: Vec<u32>,
+    pub(super) out_offset: Vec<u32>,
+}
+
+impl ProductArrays {
+    /// Append the products of all `parts`, in order.
+    fn concat(parts: &[&Self]) -> Self {
+        let n = parts.iter().map(|p| p.r.len()).sum();
+        let mut all = Self {
+            r: Vec::with_capacity(n),
+            term_start: Vec::with_capacity(n),
+            term_count: Vec::with_capacity(n),
+            row: Vec::with_capacity(n),
+            out_offset: Vec::with_capacity(n),
+        };
+        for part in parts {
+            all.r.extend(&part.r);
+            all.term_start.extend(&part.term_start);
+            all.term_count.extend(&part.term_count);
+            all.row.extend(&part.row);
+            all.out_offset.extend(&part.out_offset);
+        }
+        all
+    }
+}
+
+impl SharedProducts {
+    /// No products.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add the product of `Sq(r)` with the terms in the range `terms` of the list, all of one
+    /// degree, to row `row` from column `out_offset` on. `degree` is the degree of the product.
+    pub fn push(&mut self, degree: i32, r: PPart, terms: Range<u32>, row: u32, out_offset: u32) {
+        let group = &mut self.by_width[width_for_degree(degree) - WIDTHS.start()];
+        group.r.push(r.bits());
+        group.term_start.push(terms.start);
+        group.term_count.push(terms.end - terms.start);
+        group.row.push(row);
+        group.out_offset.push(out_offset);
+        self.max_degree = self.max_degree.max(degree);
+        self.terms_end = self.terms_end.max(terms.end);
+        self.rows_end = self.rows_end.max(row + 1);
+    }
+
+    /// The products of all `parts`, which can be collected in parallel.
+    pub fn concat(parts: &[Self]) -> Self {
+        let by_width: Vec<ProductArrays> = (0..parts.first().map_or(0, |p| p.by_width.len()))
+            .into_maybe_par_iter()
+            .map(|w| {
+                ProductArrays::concat(&parts.iter().map(|p| &p.by_width[w]).collect::<Vec<_>>())
+            })
+            .collect();
+        Self {
+            by_width: by_width.try_into().unwrap_or_default(),
+            max_degree: parts.iter().map(|p| p.max_degree).max().unwrap_or(0),
+            terms_end: parts.iter().map(|p| p.terms_end).max().unwrap_or(0),
+            rows_end: parts.iter().map(|p| p.rows_end).max().unwrap_or(0),
+        }
+    }
+
+    /// The number of (product, term) pairs.
+    pub fn num_terms(&self) -> usize {
+        self.by_width
+            .iter()
+            .flat_map(|group| &group.term_count)
+            .map(|&n| n as usize)
+            .sum()
+    }
+}
+
+/// Evaluate `products` into `num_rows` rows of `num_cols` columns, on the CPU.
+///
+/// See [`multiply_shared`] for the requirements.
+pub fn cpu_multiply_shared(
     algebra: &MilnorAlgebra,
-    max_degree: i32,
     num_cols: usize,
     col_map: Option<&[u32]>,
     num_rows: usize,
-    lists: &[u32],
-    products: &[SharedProducts],
-) -> anyhow::Result<BatchOutput> {
-    super::cuda::multiply_shared(
-        algebra, max_degree, num_cols, col_map, num_rows, lists, products,
-    )
+    terms: &[u32],
+    products: &SharedProducts,
+) -> BatchOutput {
+    let num_limbs = num_limbs(num_cols);
+    let mut limbs = vec![0u32; num_rows * num_limbs];
+    if products.num_terms() == 0 {
+        return BatchOutput::from_limbs(limbs, num_limbs);
+    }
+    let tables = algebra.seqno_tables();
+    let starts = basis_starts(algebra, products.max_degree);
+    for group in &products.by_width {
+        for (i, &r) in group.r.iter().enumerate() {
+            let list = &terms[group.term_start[i] as usize..][..group.term_count[i] as usize];
+            let Some(&first) = list.first() else {
+                continue;
+            };
+            let s_degree = starts.partition_point(|&start| start <= first) - 1;
+            let basis = algebra.ppart_table(s_degree as i32);
+            let r = PPart::from_bits(r);
+            let degree = s_degree as i32
+                + tables
+                    .xi()
+                    .iter()
+                    .zip(r.iter())
+                    .map(|(&xi, e)| xi * e as i32)
+                    .sum::<i32>();
+            let row = &mut limbs[group.row[i] as usize * num_limbs..][..num_limbs];
+            for &term in list {
+                let s = basis[(term - starts[s_degree]) as usize];
+                antidiagonal::for_each_term(degree, r, s, |t: PPart| {
+                    let idx = tables.rank(t, degree);
+                    let offset = group.out_offset[i] as usize;
+                    if let Some(bit) = output_bit(offset, idx, col_map, num_limbs) {
+                        row[bit / 32] ^= 1 << (bit % 32);
+                    }
+                });
+            }
+        }
+    }
+    BatchOutput::from_limbs(limbs, num_limbs)
+}
+
+/// [`multiply_batch`] for products that share their right factors.
+///
+/// `terms` holds basis elements numbered as [`basis_starts`] says, and `products` names ranges of
+/// it, each within one degree. On the GPU every list is then uploaded once, and the kernel finds
+/// the term of an item by itself, where [`multiply_batch`] writes out the terms of every product.
+///
+/// # Panics
+///
+/// If a product names terms past the end of the list, or a row at or past `num_rows`.
+pub fn multiply_shared(
+    algebra: &MilnorAlgebra,
+    num_cols: usize,
+    col_map: Option<&[u32]>,
+    num_rows: usize,
+    terms: &[u32],
+    products: &SharedProducts,
+) -> BatchOutput {
+    // The kernel does not check this.
+    assert!(products.terms_end as usize <= terms.len());
+    assert!(products.rows_end as usize <= num_rows);
+    #[cfg(feature = "gpu")]
+    if let Some(result) =
+        super::cuda::multiply_shared(algebra, num_cols, col_map, num_rows, terms, products)
+    {
+        match result {
+            Ok(out) => return out,
+            Err(e) => super::cuda::report_failure(&e),
+        }
+    }
+    cpu_multiply_shared(algebra, num_cols, col_map, num_rows, terms, products)
 }
 
 #[cfg(test)]
 pub(super) mod tests {
+    use std::collections::HashMap;
+
     use fp::{prime::TWO, vector::FpVector};
 
     use super::*;
@@ -344,6 +526,52 @@ pub(super) mod tests {
         (products, width)
     }
 
+    /// `products` with shared lists: equal lists of one degree are stored once.
+    pub(crate) fn share(
+        algebra: &MilnorAlgebra,
+        max_degree: i32,
+        products: &[BatchProduct],
+    ) -> (Vec<u32>, SharedProducts) {
+        let starts = basis_starts(algebra, max_degree);
+        let mut terms = Vec::new();
+        let mut lists = HashMap::new();
+        let mut shared = SharedProducts::new();
+        for p in products {
+            let list = lists
+                .entry((p.s_degree, Arc::clone(&p.term_indices)))
+                .or_insert_with(|| {
+                    let from = terms.len() as u32;
+                    let start = starts[p.s_degree as usize];
+                    terms.extend(p.term_indices.iter().map(|&i| start + i as u32));
+                    from..terms.len() as u32
+                });
+            shared.push(
+                p.r_degree + p.s_degree,
+                algebra.basis_element_from_index(p.r_degree, p.r_idx).p_part,
+                list.clone(),
+                p.row as u32,
+                p.out_offset as u32,
+            );
+        }
+        (terms, shared)
+    }
+
+    /// `products`, followed by other operations of the same degrees on the same lists.
+    pub(crate) fn repeat_lists(
+        algebra: &MilnorAlgebra,
+        rng: &mut TestRng,
+        products: &[BatchProduct],
+    ) -> Vec<BatchProduct> {
+        let mut all = products.to_vec();
+        for p in products {
+            all.push(BatchProduct {
+                r_idx: rng.range(0, algebra.dimension(p.r_degree) - 1),
+                ..p.clone()
+            });
+        }
+        all
+    }
+
     pub(crate) fn algebra(max_degree: i32) -> MilnorAlgebra {
         let algebra = MilnorAlgebra::new(TWO, false);
         algebra.compute_basis(max_degree);
@@ -410,6 +638,40 @@ pub(super) mod tests {
             for (j, &c) in kept.iter().enumerate() {
                 assert_eq!(f[c / 32] >> (c % 32) & 1, m[j / 32] >> (j % 32) & 1);
             }
+        }
+    }
+    /// A range past the end of the list never reaches the kernel.
+    #[test]
+    #[should_panic(expected = "terms_end")]
+    fn shared_ranges_are_checked() {
+        let mut shared = SharedProducts::new();
+        shared.push(20, PPart::try_from_slice(&[4]).unwrap(), 0..2, 0, 0);
+        multiply_shared(&algebra(20), 100, None, 1, &[0], &shared);
+    }
+
+    /// Shared lists give the same output as one list per product, in one piece or concatenated.
+    #[test]
+    fn cpu_shared_matches_batch() {
+        let max_degree = 140;
+        let algebra = algebra(max_degree);
+        let mut rng = TestRng::new(2);
+        let (products, width) = random_batch(&algebra, &mut rng, max_degree, 16, 2);
+        let products = repeat_lists(&algebra, &mut rng, &products);
+        let map: Vec<u32> = (0..width as u32)
+            .map(|c| if c % 3 == 0 { c / 3 } else { COL_MAP_DROP })
+            .collect();
+        let (terms, shared) = share(&algebra, max_degree, &products);
+        assert!(terms.len() < shared.num_terms());
+
+        for (num_cols, col_map) in [(width, None), (width.div_ceil(3), Some(&map[..]))] {
+            let want = cpu_multiply_batch(&algebra, num_cols, col_map, 16, &products);
+            let got = cpu_multiply_shared(&algebra, num_cols, col_map, 16, &terms, &shared);
+            assert_eq!(got, want);
+            let parts = [shared.clone(), SharedProducts::new(), shared.clone()];
+            let twice = SharedProducts::concat(&parts);
+            assert_eq!(twice.num_terms(), 2 * shared.num_terms());
+            let got = cpu_multiply_shared(&algebra, num_cols, col_map, 16, &terms, &twice);
+            assert!(got.iter_rows().flatten().all(|&limb| limb == 0));
         }
     }
 }

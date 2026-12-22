@@ -131,7 +131,6 @@ use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
 static N: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 struct Alg {
-    bits: Vec<Vec<u64>>,
     /// Number of basis elements below each degree.
     start: Vec<u32>,
     a: MilnorAlgebra,
@@ -170,24 +169,11 @@ impl Alg {
             .collect();
         let w = r.iter().map(|x| x.iter().map(weight).collect()).collect();
         {
-            let bits: Vec<Vec<u64>> = (0..=t)
-                .map(|d| {
-                    (0..a.dimension(d))
-                        .map(|i| a.basis_element_from_index(d, i).p_part.bits())
-                        .collect()
-                })
-                .collect();
             let mut start = vec![0u32];
             for d in 0..=t {
                 start.push(start[d as usize] + a.dimension(d) as u32);
             }
-            Self {
-                bits,
-                start,
-                a,
-                r,
-                w,
-            }
+            Self { start, a, r, w }
         }
     }
 
@@ -470,65 +456,22 @@ impl Res {
                 .collect();
             let lists = parts.concat();
             assert_eq!(lists.len(), at as usize);
-            // Products by the number of xi_i that can occur.
-            let class = |d: i32| {
-                if d < 127 {
-                    0
-                } else if d < 255 {
-                    1
-                } else if d < 511 {
-                    2
-                } else {
-                    3
-                }
-            };
-            let parts: Vec<Vec<SharedProducts>> = chunk
+            let parts: Vec<SharedProducts> = chunk
                 .chunks(4096)
                 .collect::<Vec<_>>()
                 .into_maybe_par_iter()
                 .map(|c| {
-                    let mut p: Vec<SharedProducts> = (0..4)
-                        .map(|k| SharedProducts {
-                            min_degree: [0, 127, 255, 511][k],
-                            ..Default::default()
-                        })
-                        .collect();
+                    let mut p = SharedProducts::new();
                     for (r, o) in c.iter().filter(|r| r.0.d > 0) {
-                        let bits = self.al.bits[r.d as usize][r.i as usize];
+                        let op = self.al.a.ppart_table(r.d)[r.i as usize];
                         for &(of, sd, at, n) in &blocks[&r.g] {
-                            let q = &mut p[class(r.d + sd)];
-                            q.r.push(bits);
-                            q.list.push(at);
-                            q.len.push(n);
-                            q.row.push(o - r0);
-                            q.offset.push(of);
+                            p.push(r.d + sd, op, at..at + n, o - r0, of);
                         }
                     }
                     p
                 })
                 .collect();
-            let prods: Vec<SharedProducts> = (0..4usize)
-                .into_maybe_par_iter()
-                .map(|k| {
-                    let n = parts.iter().map(|p| p[k].r.len()).sum();
-                    let mut q = SharedProducts {
-                        min_degree: [0, 127, 255, 511][k],
-                        r: Vec::with_capacity(n),
-                        list: Vec::with_capacity(n),
-                        len: Vec::with_capacity(n),
-                        row: Vec::with_capacity(n),
-                        offset: Vec::with_capacity(n),
-                    };
-                    for p in &parts {
-                        q.r.extend(&p[k].r);
-                        q.list.extend(&p[k].list);
-                        q.len.extend(&p[k].len);
-                        q.row.extend(&p[k].row);
-                        q.offset.extend(&p[k].offset);
-                    }
-                    q
-                })
-                .collect();
+            let prods = SharedProducts::concat(&parts);
             Some((lists, prods, items))
         });
         let Some((lists, prods, items)) = built else {
@@ -537,16 +480,7 @@ impl Res {
         N[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         N[1].fetch_add(items as u64, std::sync::atomic::Ordering::Relaxed);
         let o = clock(1, || {
-            multiply_shared(
-                &self.al.a,
-                self.al.r.len() as i32 - 1,
-                cols,
-                map,
-                nr,
-                &lists,
-                &prods,
-            )
-            .expect("GPU multiplication")
+            multiply_shared(&self.al.a, cols, map, nr, &lists, &prods)
         });
         let words = out.words;
         let rows: Vec<&[u32]> = o.iter_rows().collect();

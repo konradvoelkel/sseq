@@ -37,7 +37,6 @@ impl SeqnoTables {
     }
 
     /// The degrees of the $\xi_i$.
-    #[cfg(feature = "gpu")]
     pub(super) fn xi(&self) -> &[i32] {
         self.xi
     }
