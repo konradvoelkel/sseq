@@ -6,13 +6,14 @@
 //! cargo run --release --no-default-features --features concurrent,gpu --example cmot -- T [FILE]
 //! ```
 //!
-//! This resolves through internal degree (stem + filtration) `T`. The lifted differentials are
+//! This resolves through internal degree (stem + filtration) `T`, which is at most 280. The lifted differentials are
 //! stored in `FILE`, from which a run that was stopped, or a run with a larger `T`, goes on.
 //! Without a `FILE` they are stored in a temporary file. `CMOT_WORKERS` sets how many internal
 //! degrees are computed at once.
 //!
 //! The products run on an NVIDIA GPU with the `gpu` feature, and otherwise, which is much slower,
-//! on one CPU thread per degree. The `logging` feature reports each finished degree.
+//! on one CPU thread per degree. `MILNOR_CUDA_DEVICE` chooses the GPU by number, and with
+//! `MILNOR_CUDA_DISABLE` set none is used. The `logging` feature reports each finished degree.
 //!
 //! See [`ext::nassau::motivic::Resolution`] for the method. The program panics if a check of the
 //! ranks or of $d^2 = 0$ fails.
@@ -35,6 +36,7 @@
 #[cfg(all(unix, target_endian = "little", target_pointer_width = "64"))]
 fn main() -> anyhow::Result<()> {
     use std::{
+        env::VarError,
         fs::{File, OpenOptions},
         io::Write,
     };
@@ -62,15 +64,16 @@ fn main() -> anyhow::Result<()> {
             .with_context(|| format!("opening {}", path.display()))?,
         None => tempfile::tempfile()?,
     };
+    anyhow::ensure!(args.next().is_none(), "usage: cmot T [FILE]");
     let workers = match std::env::var("CMOT_WORKERS") {
         Ok(workers) => workers
             .parse()
             .context("CMOT_WORKERS must be the number of degrees to compute at once")?,
-        Err(_) => DEFAULT_WORKERS,
+        Err(VarError::NotPresent) => DEFAULT_WORKERS,
+        Err(e) => return Err(e).context("CMOT_WORKERS"),
     };
 
-    let resolution = Resolution::new(max_degree, file)?;
-    resolution.compute(workers)?;
+    let resolution = Resolution::compute(max_degree, file, workers)?;
 
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     for s in 0..=max_degree {

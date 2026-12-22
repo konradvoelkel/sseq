@@ -3,6 +3,8 @@ use std::{
     io::{Read, Seek},
 };
 
+use algebra::Algebra;
+
 use super::*;
 use crate::{
     chain_complex::{ChainComplex, FreeChainComplex},
@@ -11,9 +13,7 @@ use crate::{
 
 /// Resolve through `max_degree`, continuing `file`.
 fn resolve(max_degree: i32, file: &File) -> Resolution {
-    let resolution = Resolution::new(max_degree, file.try_clone().unwrap()).unwrap();
-    resolution.compute(3).unwrap();
-    resolution
+    Resolution::compute(max_degree, file.try_clone().unwrap(), 3).unwrap()
 }
 
 /// The generators and their indecomposable terms.
@@ -116,13 +116,13 @@ fn resumes() {
     let len = file.metadata().unwrap().len();
     std::io::Write::write_all(&mut file, &[1, 0, 0, 0, 13]).unwrap();
     assert!(file.metadata().unwrap().len() > len);
-    let resumed = Resolution::new(30, file.try_clone().unwrap()).unwrap();
+    let resumed = Resolution::compute(30, file.try_clone().unwrap(), 1).unwrap();
     assert_eq!(resumed.loaded_degree(), 12);
-    resumed.compute(1).unwrap();
     assert_eq!(summary(&resumed), summary(&whole));
+    drop(resumed);
 
     // Everything is loaded.
-    let loaded = Resolution::new(30, file).unwrap();
+    let loaded = Resolution::compute(30, file, 1).unwrap();
     assert_eq!(loaded.loaded_degree(), 30);
     assert_eq!(summary(&loaded), summary(&whole));
 }
@@ -132,12 +132,46 @@ fn resumes() {
 fn files_are_reproducible() {
     let contents = || {
         let mut file = tempfile::tempfile().unwrap();
-        let resolution = Resolution::new(20, file.try_clone().unwrap()).unwrap();
-        resolution.compute(1).unwrap();
+        Resolution::compute(20, file.try_clone().unwrap(), 1).unwrap();
         let mut contents = vec![];
         file.rewind().unwrap();
         file.read_to_end(&mut contents).unwrap();
         contents
     };
     assert_eq!(contents(), contents());
+}
+
+/// The smallest degrees, and every degree out of range.
+#[test]
+fn extreme_degrees() {
+    for (max_degree, num_gens) in [(0, 1), (1, 2), (2, 4)] {
+        let file = tempfile::tempfile().unwrap();
+        for _ in 0..2 {
+            let resolution = resolve(max_degree, &file);
+            assert_eq!(summary(&resolution).len(), num_gens, "through {max_degree}");
+            assert_eq!(resolution.generators(-1).count(), 0);
+            assert_eq!(resolution.generators(max_degree + 1).count(), 0);
+        }
+    }
+    for max_degree in [i32::MIN, -1, MAX_DEGREE + 1, i32::MAX] {
+        let file = tempfile::tempfile().unwrap();
+        assert!(Resolution::compute(max_degree, file, 1).is_err());
+    }
+}
+
+/// A file that goes further than asked is not cut off.
+#[test]
+fn longer_files_are_kept() {
+    let file = tempfile::tempfile().unwrap();
+    resolve(12, &file);
+    assert!(Resolution::compute(10, file.try_clone().unwrap(), 1).is_err());
+    assert_eq!(resolve(12, &file).loaded_degree(), 12);
+}
+
+#[test]
+fn max_degree_is_the_last_with_16_bits() {
+    let algebra = MilnorAlgebra::new(fp::prime::TWO, false);
+    algebra.compute_basis(MAX_DEGREE + 1);
+    assert!(algebra.dimension(MAX_DEGREE) <= 1 << u16::BITS);
+    assert!(algebra.dimension(MAX_DEGREE + 1) > 1 << u16::BITS);
 }

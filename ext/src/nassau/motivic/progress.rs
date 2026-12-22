@@ -18,16 +18,49 @@ struct State {
     next: usize,
     /// Whether a thread failed, so that the others should not wait for it.
     failed: bool,
+    /// The number of [`Worker`]s that have not stopped.
+    working: usize,
 }
 
-/// Marks the computation as failed when dropped, unless it is defused.
-struct FailOnDrop<'a>(Option<&'a Progress>);
+/// One of the threads that compute, from [`Progress::worker`].
+///
+/// When it is dropped without having come to the end, by an error or a panic, the computation has
+/// failed. Dropping it waits until every worker has stopped, because the driver of the GPU may hang
+/// if a thread that used it ends while others use it.
+pub(super) struct Worker<'a> {
+    progress: &'a Progress,
+    succeeded: bool,
+}
 
-impl Drop for FailOnDrop<'_> {
-    fn drop(&mut self) {
-        if let Some(progress) = self.0 {
-            progress.update(|state| state.failed = true);
+impl Worker<'_> {
+    /// Call `compute` on one degree after the other until there are none left, it breaks off, or
+    /// some worker fails.
+    pub(super) fn run(
+        mut self,
+        compute: impl Fn(i32) -> anyhow::Result<ControlFlow<()>>,
+    ) -> anyhow::Result<()> {
+        while let Some(degree) = self.progress.next_degree() {
+            if compute(degree)?.is_break() {
+                break;
+            }
         }
+        self.succeeded = true;
+        Ok(())
+    }
+}
+
+impl Drop for Worker<'_> {
+    fn drop(&mut self) {
+        self.progress.update(|state| {
+            state.failed |= !self.succeeded;
+            state.working -= 1;
+        });
+        let state = self.progress.state.lock().unwrap();
+        let _state = self
+            .progress
+            .changed
+            .wait_while(state, |state| state.working > 0)
+            .unwrap();
     }
 }
 
@@ -42,28 +75,19 @@ impl Progress {
                 finished,
                 next,
                 failed: false,
+                working: 0,
             }),
             changed: Condvar::new(),
         }
     }
 
-    /// Call `compute` on one degree after the other until there are none left, it breaks off, or
-    /// some thread fails, by an error or a panic.
-    pub(super) fn run(
-        &self,
-        compute: impl Fn(i32) -> anyhow::Result<ControlFlow<()>>,
-    ) -> anyhow::Result<()> {
-        let mut guard = FailOnDrop(Some(self));
-        while let Some(degree) = self.next_degree() {
-            if compute(degree)?.is_break() {
-                break;
-            }
+    /// Register a thread before it starts.
+    pub(super) fn worker(&self) -> Worker<'_> {
+        self.update(|state| state.working += 1);
+        Worker {
+            progress: self,
+            succeeded: false,
         }
-        // The driver of the GPU may hang if a thread that used it ends while others use it.
-        let last = self.state.lock().unwrap().finished.len() - 1;
-        let _ = self.wait_for(last as i32, usize::MAX);
-        guard.0 = None;
-        Ok(())
     }
 
     /// Take the next degree, if there is one and no thread has failed.
@@ -123,7 +147,8 @@ mod tests {
         };
         let results: Vec<_> = std::thread::scope(|scope| {
             let threads: Vec<_> = (0..3)
-                .map(|_| scope.spawn(|| progress.run(compute)))
+                .map(|_| progress.worker())
+                .map(|worker| scope.spawn(|| worker.run(compute)))
                 .collect();
             threads.into_iter().map(|t| t.join().unwrap()).collect()
         });

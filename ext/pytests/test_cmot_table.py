@@ -51,6 +51,21 @@ def test_classical_ranks(rows):
     assert free == {1: 0, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1}
 
 
+@pytest.mark.parametrize("num_lines", [10, 60, 252])
+def test_cut_off_input(num_lines):
+    """Output that was cut off at the end of a line is refused."""
+    lines = (EXAMPLES / "benchmarks" / "cmot").read_text().splitlines(keepends=True)
+    assert len(lines) > num_lines + 1
+    result = subprocess.run(
+        [sys.executable, EXAMPLES / "cmot_table.py", "-"],
+        input="".join(lines[1 : num_lines + 1]),
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "missing" in result.stderr or "cut off" in result.stderr
+
+
 def test_empty_input():
     """Input without generators is refused with a reason."""
     result = subprocess.run(

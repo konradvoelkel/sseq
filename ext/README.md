@@ -71,6 +71,8 @@ In particular, we highlight the following notable functionality:
 * Adams d2's via the secondary Steenrod algebra (see the `secondary` example)
 * Massey products (see the `massey` example)
 * Unstable Adams E2 term for spheres (see the `unstable_chart` example)
+* The C-motivic Adams E2 term for the sphere, on a GPU if there is one (see the
+  `cmot` example)
 
 
 ## Library documentation

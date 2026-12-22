@@ -3,6 +3,7 @@
 use std::{collections::BTreeMap, fs::File, ops::ControlFlow};
 
 use algebra::{MilnorAlgebra, milnor_algebra::batch::COL_MAP_DROP};
+use anyhow::Context;
 use maybe_rayon::prelude::*;
 use once::OnceVec;
 use rustc_hash::FxHashMap;
@@ -26,6 +27,10 @@ use subalgebra::Subalgebra;
 /// The columns of a matrix split by weight start at multiples of this, the bits of a word, so
 /// that blocks can be cut from it without shifting.
 const BLOCK_ALIGNMENT: usize = u64::BITS as usize;
+
+/// The largest degree in which the basis elements of $A_C$ can be numbered by a `u16`, as the save
+/// file does.
+pub const MAX_DEGREE: i32 = 280;
 
 /// The weights whose blocks are computed in one matrix.
 const WEIGHTS_PER_MATRIX: usize = 8;
@@ -99,22 +104,34 @@ pub struct IndecomposableTerm {
 }
 
 impl Resolution {
-    /// Resolve through internal degree `max_degree`, once [`Self::compute`] is called.
+    /// Resolve through internal degree `max_degree`, computing up to `num_degrees` degrees at once.
     ///
     /// `file` must be open for reading and writing, and is either empty or from an earlier
     /// resolution, whose complete degrees are loaded. While the resolution exists nothing else
-    /// may change it.
-    pub fn new(max_degree: i32, file: File) -> anyhow::Result<Self> {
-        anyhow::ensure!(max_degree >= 0, "the degree must not be negative");
-        let operations = Operations::new(max_degree);
+    /// may change it, including through a clone of `file`, which the lock on the file does not
+    /// keep out.
+    ///
+    /// # Errors
+    ///
+    /// If `max_degree` is not between 0 and [`MAX_DEGREE`], or the file is in use, cannot be read
+    /// or written, is not the file of a resolution or goes beyond `max_degree`. The degrees that
+    /// were completed stay in the file.
+    pub fn compute(max_degree: i32, file: File, num_degrees: usize) -> anyhow::Result<Self> {
+        let resolution = Self::load(max_degree, file)?;
+        resolution.compute_degrees(num_degrees)?;
+        Ok(resolution)
+    }
+
+    /// The resolution with the degrees that are complete in `file`.
+    fn load(max_degree: i32, file: File) -> anyhow::Result<Self> {
         anyhow::ensure!(
-            (0..=max_degree).all(|d| operations.dimension(d) <= 1 << u16::BITS),
-            "the algebra is too large in degree {max_degree} to store an index in 16 bits"
+            (0..=MAX_DEGREE).contains(&max_degree),
+            "the degree must be between 0 and {MAX_DEGREE}"
         );
         let (store, stored, loaded_degree) = Store::open(file)?;
         anyhow::ensure!(
             loaded_degree <= max_degree,
-            "the save file already reaches degree {loaded_degree}"
+            "the save file already reaches degree {loaded_degree}; ask for at least that"
         );
         // A generator of $C_s$ has degree at least `s`.
         let generators: Vec<OnceVec<Generator>> =
@@ -129,6 +146,7 @@ impl Resolution {
         if generators[0].is_empty() {
             generators[0].push(store.push_generator(0, 0, 0, std::iter::empty())?);
         }
+        let operations = Operations::new(max_degree);
         Ok(Self {
             subalgebras: Subalgebra::all(&operations),
             operations,
@@ -150,17 +168,21 @@ impl Resolution {
 
     /// The generators of $C_s$ in order of degree, and their motivic weights.
     pub fn generators(&self, s: i32) -> impl Iterator<Item = (BidegreeGenerator, i32)> {
-        let generators = &self.generators[s as usize];
-        (0..generators.len()).map(move |i| {
-            let g = self.bidegree_generator(s as usize, i as u32);
-            (g, generators[i].weight)
-        })
+        let s = usize::try_from(s).unwrap_or(usize::MAX);
+        let generators = self.generators.get(s).into_iter().flat_map(OnceVec::iter);
+        (0..)
+            .zip(generators)
+            .map(move |(i, g)| (self.bidegree_generator(s, i), g.weight))
     }
 
     /// The terms $\tau^p g'$ and $\tau^p Sq^{2^i} g'$ of the differential of `g`.
     ///
     /// The first kind is the differential of $\mathrm{Hom}_{A_C}(C_\bullet, \mathbb{F}_2[\tau])$,
     /// whose cohomology is `Ext`, and the second gives the products by the $h_i$ on it.
+    ///
+    /// # Panics
+    ///
+    /// If `g` is not one of [`Self::generators`].
     pub fn indecomposable_terms(
         &self,
         g: BidegreeGenerator,
@@ -168,6 +190,7 @@ impl Resolution {
         let s = g.s() as usize;
         let first = self.generators[s].partition_point(|h| h.degree < g.t());
         let generator = &self.generators[s][first + g.idx()];
+        assert_eq!(generator.degree, g.t(), "there is no generator {g}");
         generator.differential.iter().filter_map(move |block| {
             let target = &self.generators[s - 1][block.target as usize];
             let degree = generator.degree - target.degree;
@@ -210,18 +233,26 @@ impl Resolution {
     /// The bidegree `(s, t)` needs `(s, t - 1)` and `(s - 1, t)`, so each degree can follow the
     /// one before it at a distance of one `s`. Without the `concurrent` feature they are computed
     /// one after the other.
-    pub fn compute(&self, num_degrees: usize) -> anyhow::Result<()> {
+    ///
+    /// This must be called only once, since it adds to the generators.
+    fn compute_degrees(&self, num_degrees: usize) -> anyhow::Result<()> {
         let num_threads = if cfg!(feature = "concurrent") {
-            num_degrees.max(1)
+            let num_left = (self.max_degree() - self.loaded_degree) as usize;
+            num_degrees.min(num_left).max(1)
         } else {
             1
         };
         let progress = Progress::new(self.loaded_degree, self.max_degree());
         // These threads mostly wait for each other, so they must not come from the thread pool.
         std::thread::scope(|scope| {
-            let threads: Vec<_> = (0..num_threads)
-                .map(|_| scope.spawn(|| progress.run(|t| self.compute_degree(t, &progress))))
-                .collect();
+            let mut threads = vec![];
+            for _ in 0..num_threads {
+                let worker = progress.worker();
+                let thread = std::thread::Builder::new()
+                    .spawn_scoped(scope, || worker.run(|t| self.compute_degree(t, &progress)))
+                    .context("starting a thread")?;
+                threads.push(thread);
+            }
             threads.into_iter().try_for_each(|thread| {
                 thread
                     .join()

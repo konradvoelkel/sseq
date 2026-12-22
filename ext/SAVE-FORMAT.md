@@ -3,6 +3,9 @@
 A save directory is one [Zarr v3](https://zarr-specs.readthedocs.io/en/latest/v3/core/v3.0.html)
 store. Integers are little-endian, and an `FpVector` is serialized as its limbs (`u64`s).
 
+The example `cmot` does not use this format but a single file of its own, described at `Store` in
+`src/nassau/motivic/store.rs`.
+
 ## Layout
 
 ```text

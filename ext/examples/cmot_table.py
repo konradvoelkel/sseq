@@ -62,7 +62,8 @@ class Cochains:
             bit = leading_bit(cocycle)
             summand = self.summands[bit]
             power = self.weights[bit] - weight
-            assert power >= 0, "the cocycle does not have this weight"
+            if power < 0:
+                raise ValueError("the cocycle does not have this weight")
             if summand.torsion is None or power < summand.torsion:
                 terms.append((power, indices[bit]))
             cocycle ^= summand.cocycle
@@ -105,6 +106,7 @@ def parse(
     weights: dict[Bidegree, dict[int, int]] = defaultdict(dict)
     coboundaries: dict[Bidegree, Pairs] = defaultdict(list)
     products: dict[tuple[int, int, int], Pairs] = defaultdict(list)
+    counted: set[Bidegree] = set()
     for line in filter(str.strip, lines):
         kind, *numbers = line.split()
         if kind == "G":
@@ -116,6 +118,15 @@ def parse(
         elif kind == "H":
             i, s, t, k, j, _ = map(int, numbers)
             products[i, s - 1, t - 2**i].append((j, k))
+        else:
+            s, t, count = map(int, [kind, *numbers])
+            counted.add((s, t))
+            if len(weights[s, t]) != count:
+                raise ValueError(
+                    f"generators are missing in filtration {s}, degree {t}"
+                )
+    if counted != set(weights):
+        raise ValueError("the output of cmot is cut off")
     cochains = {bidegree: Cochains(w) for bidegree, w in weights.items()}
     return cochains, coboundaries, products
 
@@ -156,6 +167,9 @@ def table(lines: Iterable[str]) -> Iterator[str]:
     decompose(cochains, coboundaries)
     squares = range(max((i for i, _, _ in products), default=-1) + 1)
     max_degree = max(t for _, t in cochains)
+    # There is a power of h_0 in every filtration up to the largest degree.
+    if (max_degree, max_degree) not in cochains:
+        raise ValueError("the output of cmot is cut off")
 
     header = ["stem", "filtration", "index", "weight", "tau_torsion"]
     yield ",".join(header + [f"h{i}" for i in squares])

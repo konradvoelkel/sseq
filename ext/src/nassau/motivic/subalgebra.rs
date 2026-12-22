@@ -151,7 +151,7 @@ fn is_closed(heights: &[u32]) -> bool {
 mod tests {
     use super::*;
 
-    /// The profiles found among all small ones, including those of the $A(n)$.
+    /// Those of the $A(n)$ are closed, and some others are not.
     #[test]
     fn closed_profiles() {
         assert!(is_closed(&[]));
