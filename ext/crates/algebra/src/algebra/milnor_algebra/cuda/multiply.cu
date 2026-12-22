@@ -102,7 +102,8 @@ __device__ __forceinline__ void antidiag_body(
     const u64 *__restrict__ prod_r, const u32 *__restrict__ prod_row_base,
     const u32 *__restrict__ prod_out_offset, const u32 *__restrict__ g, const u32 *__restrict__ xi,
     u32 *out, const u32 *__restrict__ col_map, u32 col_map_len, u32 use_col_map, u32 num_items,
-    u32 *counter, u32 width, u32 num_limbs, u64 out_len) {
+    u32 *counter, u32 width, u32 num_limbs, u64 out_len, const u32 *__restrict__ prod_list,
+    u32 num_prods) {
     constexpr u32 CELLS = N * (N - 1) / 2;
     u16 *base = smem + threadIdx.x;
 // Cell (i, j), i + j = d: diagonals 2..d-1 hold 1 + 2 + ... + (d - 2) cells before it.
@@ -147,9 +148,23 @@ __device__ __forceinline__ void antidiag_body(
         if (!live) {
             if (have) {
                 // ---- INIT
-                u32 p = term_prod[item];
+                // With shared lists (num_prods > 0) `term_prod` holds the first item of each
+                // product, and `prod_list` the start of its terms in `term_gei`.
+                u32 p, e;
+                if (num_prods) {
+                    u32 hi = num_prods;
+                    p = 0;
+                    while (hi - p > 1) {
+                        u32 mid = p + (hi - p) / 2;
+                        if (term_prod[mid] <= item) p = mid; else hi = mid;
+                    }
+                    e = term_gei[prod_list[p] + (item - term_prod[p])];
+                } else {
+                    p = term_prod[item];
+                    e = term_gei[item];
+                }
                 u64 rbits = prod_r[p];
-                u64 sbits = pp[term_gei[item]];
+                u64 sbits = pp[e];
                 row_base = prod_row_base[p];
                 out_offset = prod_out_offset[p];
                 item = atomicAdd(counter, 1u);
@@ -305,10 +320,11 @@ __device__ __forceinline__ void antidiag_body(
         const u32 *__restrict__ prod_row_base, const u32 *__restrict__ prod_out_offset,            \
         const u32 *__restrict__ g, const u32 *__restrict__ xi, u32 *out,                           \
         const u32 *__restrict__ col_map, u32 col_map_len, u32 use_col_map, u32 num_items,          \
-        u32 *counter, u32 width, u32 num_limbs, u64 out_len) {                                     \
+        u32 *counter, u32 width, u32 num_limbs, u64 out_len, const u32 *__restrict__ prod_list,    \
+        u32 num_prods) {                                                                           \
         antidiag_body<NN>(pp, term_gei, term_prod, prod_r, prod_row_base, prod_out_offset, g, xi,  \
                           out, col_map, col_map_len, use_col_map, num_items, counter, width,       \
-                          num_limbs, out_len);                                                     \
+                          num_limbs, out_len, prod_list, num_prods);                               \
     }
 
 ANTIDIAG_ENTRY(6)

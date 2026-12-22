@@ -5,7 +5,7 @@
 //! ```
 //!
 //! resolves through internal degree (stem + filtration) `T`. The lifted differentials are stored in `FILE`; a run that was stopped, or a run with a
-//! larger `T`, continues from there. Without a GPU the products run on one CPU thread, which is much slower.
+//! larger `T`, continues from there. `CMOT_WORKERS` (default 6) sets how many degrees are computed at once. Without a GPU the products run on one CPU thread, which is much slower.
 //!
 //! Method: Nassau's algorithm (arXiv:1910.04063) over `A_C / tau`, as in section 7 of that paper: resolve modulo `tau`, then correct the new
 //! differentials one power of `tau` at a time. What this program adds:
@@ -15,6 +15,8 @@
 //! * Everything is written in the classical Milnor basis: `Sq(r_1, r_2, ..)` stands for `tau(E) xi(R)` with `r_j = 2 R_j + E_{j-1}`. A product over
 //!   `A_C` is then the classical product, the power of `tau` being the drop in weight, and the product modulo `tau` is the part without a drop. So
 //!   only the lifted differentials are stored, and the batched classical multiplication (`milnor_algebra::batch`, on the GPU) computes everything.
+//!
+//! * Several internal degrees run at once: the bidegree `(s, t)` only needs `(s, t - 1)` and `(s - 1, t)`.
 //!
 //! The program asserts that the ranks are exact in the zero signature and that `d^2 = 0` over `F_2[tau]`.
 //!
@@ -53,7 +55,8 @@ unsafe extern "C" {
 /// The save file, mapped read-only far past its end; only written parts are ever read.
 struct Store {
     f: std::fs::File,
-    len: u64,
+    len: std::sync::atomic::AtomicU64,
+    lock: std::sync::Mutex<()>,
     map: *const u8,
 }
 unsafe impl Sync for Store {}
@@ -61,13 +64,47 @@ unsafe impl Send for Store {}
 impl Store {
     fn terms(&self, b: &Block, low: bool) -> &[u16] {
         let n = b.top as usize + if low { b.low as usize } else { 0 };
-        assert!(b.at + 2 * n as u64 <= self.len && b.at % 2 == 0);
+        assert!(b.at + 2 * n as u64 <= self.len.load(Acquire) && b.at % 2 == 0);
         // SAFETY: the range lies inside the file, which only grows while this process runs.
         unsafe { std::slice::from_raw_parts(self.map.add(b.at as usize) as *const u16, n) }
     }
-    fn append(&mut self, x: &[u8]) {
-        self.f.write_all(x).unwrap();
-        self.len += x.len() as u64;
+    /// Append a record and return its position.
+    fn append(&self, x: &[u8]) -> u64 {
+        let _l = self.lock.lock().unwrap();
+        (&self.f).write_all(x).unwrap();
+        self.len.fetch_add(x.len() as u64, Release)
+    }
+}
+/// The generators of one C_s in order of degree. One thread appends while others read.
+struct Col {
+    p: *mut Gen,
+    n: std::sync::atomic::AtomicUsize,
+}
+const COL: usize = 1 << 18;
+unsafe impl Sync for Col {}
+unsafe impl Send for Col {}
+impl Col {
+    fn new() -> Self {
+        let mut v = std::mem::ManuallyDrop::new(Vec::with_capacity(COL));
+        Self {
+            p: v.as_mut_ptr(),
+            n: Default::default(),
+        }
+    }
+    /// Only one thread at a time may append: the schedule gives (s, t) to one, after (s, t - 1).
+    fn push(&self, g: Gen) {
+        let n = self.n.load(Acquire);
+        assert!(n < COL);
+        // SAFETY: slot n is inside the allocation and not yet visible to readers.
+        unsafe { self.p.add(n).write(g) };
+        self.n.store(n + 1, Release);
+    }
+}
+impl std::ops::Deref for Col {
+    type Target = [Gen];
+    fn deref(&self) -> &[Gen] {
+        // SAFETY: the first n slots are written and never change.
+        unsafe { std::slice::from_raw_parts(self.p, self.n.load(Acquire)) }
     }
 }
 struct Gen {
@@ -85,7 +122,14 @@ struct Sub {
     ops: Vec<OpIndex>,
 }
 
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+/// Multiplications on the GPU, and their items (pairs of an operation and a term).
+static N: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 struct Alg {
+    bits: Vec<Vec<u64>>,
+    /// Number of basis elements below each degree.
+    start: Vec<u32>,
     a: MilnorAlgebra,
     r: Vec<Vec<[u32; 9]>>,
     w: Vec<Vec<i32>>,
@@ -121,7 +165,26 @@ impl Alg {
             })
             .collect();
         let w = r.iter().map(|x| x.iter().map(weight).collect()).collect();
-        Self { a, r, w }
+        {
+            let bits: Vec<Vec<u64>> = (0..=t)
+                .map(|d| {
+                    (0..a.dimension(d))
+                        .map(|i| a.basis_element_from_index(d, i).p_part.bits())
+                        .collect()
+                })
+                .collect();
+            let mut start = vec![0u32];
+            for d in 0..=t {
+                start.push(start[d as usize] + a.dimension(d) as u32);
+            }
+            Self {
+                bits,
+                start,
+                a,
+                r,
+                w,
+            }
+        }
     }
     fn dim(&self, d: i32) -> usize {
         if d < 0 { 0 } else { self.r[d as usize].len() }
@@ -221,7 +284,7 @@ struct Row {
 
 struct Res {
     al: Alg,
-    c: Vec<Vec<Gen>>,
+    c: Vec<Col>,
     st: Store,
 }
 /// A block of a matrix: `rows` rows of `cols` bits, each row starting at a multiple of `words` words.
@@ -305,6 +368,191 @@ impl Res {
             }
         }
     }
+    /// The rows with trivial operation, which are copies of differentials.
+    #[cfg(feature = "gpu")]
+    fn units(
+        &self,
+        s: usize,
+        chunk: &[(Row, u32)],
+        off: &[usize],
+        map: Option<&[u32]>,
+        low: bool,
+        out: &mut Bits,
+    ) {
+        for (r, o) in chunk.iter().filter(|r| r.0.d == 0) {
+            for k in &self.c[s][r.g as usize].d {
+                for &i in self.st.terms(k, low) {
+                    let c = off[k.tg as usize] + i as usize;
+                    let c = map.map_or(c, |m| m[c] as usize);
+                    if c != COL_MAP_DROP as usize {
+                        out.v[*o as usize * out.words + c / 64] ^= 1 << (c % 64);
+                    }
+                }
+            }
+        }
+    }
+    /// The other rows on the GPU, each list of terms sent once. False if there is too little to do.
+    #[cfg(feature = "gpu")]
+    fn shared(
+        &self,
+        s: usize,
+        chunk: &[(Row, u32)],
+        r0: u32,
+        nr: usize,
+        off: &[usize],
+        map: Option<&[u32]>,
+        cols: usize,
+        low: bool,
+        out: &mut Bits,
+    ) -> bool {
+        use algebra::milnor_algebra::batch::{SharedProducts, multiply_shared};
+        let built = clock(0, || {
+            let mut need: Vec<u32> = chunk.iter().filter(|r| r.0.d > 0).map(|r| r.0.g).collect();
+            need.sort();
+            need.dedup();
+            // Per generator: offset, right degree, start and length of each block.
+            let mut at = 0u32;
+            let mut blocks: HashMap<u32, Vec<(u32, i32, u32, u32)>> = HashMap::new();
+            for &g in &need {
+                let x = &self.c[s][g as usize];
+                let l =
+                    x.d.iter()
+                        .filter_map(|k| {
+                            let n = k.top + if low { k.low } else { 0 };
+                            let e = (
+                                off[k.tg as usize] as u32,
+                                x.deg - self.c[s - 1][k.tg as usize].deg,
+                                at,
+                                n,
+                            );
+                            at += n;
+                            (n > 0).then_some(e)
+                        })
+                        .collect();
+                blocks.insert(g, l);
+            }
+            let items: usize = chunk
+                .iter()
+                .filter(|r| r.0.d > 0)
+                .map(|r| blocks[&r.0.g].iter().map(|b| b.3 as usize).sum::<usize>())
+                .sum();
+            if items <= 300 {
+                return None;
+            }
+            let parts: Vec<Vec<u32>> = need
+                .chunks(16)
+                .map(|c| c.to_vec())
+                .collect::<Vec<_>>()
+                .into_maybe_par_iter()
+                .map(|c| {
+                    let mut v = vec![];
+                    for g in c {
+                        let x = &self.c[s][g as usize];
+                        for k in &x.d {
+                            let base =
+                                self.al.start[(x.deg - self.c[s - 1][k.tg as usize].deg) as usize];
+                            v.extend(self.st.terms(k, low).iter().map(|&i| base + i as u32));
+                        }
+                    }
+                    v
+                })
+                .collect();
+            let lists = parts.concat();
+            assert_eq!(lists.len(), at as usize);
+            // Products by the number of xi_i that can occur.
+            let class = |d: i32| {
+                if d < 127 {
+                    0
+                } else if d < 255 {
+                    1
+                } else if d < 511 {
+                    2
+                } else {
+                    3
+                }
+            };
+            let parts: Vec<Vec<SharedProducts>> = chunk
+                .chunks(4096)
+                .collect::<Vec<_>>()
+                .into_maybe_par_iter()
+                .map(|c| {
+                    let mut p: Vec<SharedProducts> = (0..4)
+                        .map(|k| SharedProducts {
+                            min_degree: [0, 127, 255, 511][k],
+                            ..Default::default()
+                        })
+                        .collect();
+                    for (r, o) in c.iter().filter(|r| r.0.d > 0) {
+                        let bits = self.al.bits[r.d as usize][r.i as usize];
+                        for &(of, sd, at, n) in &blocks[&r.g] {
+                            let q = &mut p[class(r.d + sd)];
+                            q.r.push(bits);
+                            q.list.push(at);
+                            q.len.push(n);
+                            q.row.push(o - r0);
+                            q.offset.push(of);
+                        }
+                    }
+                    p
+                })
+                .collect();
+            let prods: Vec<SharedProducts> = (0..4usize)
+                .into_maybe_par_iter()
+                .map(|k| {
+                    let n = parts.iter().map(|p| p[k].r.len()).sum();
+                    let mut q = SharedProducts {
+                        min_degree: [0, 127, 255, 511][k],
+                        r: Vec::with_capacity(n),
+                        list: Vec::with_capacity(n),
+                        len: Vec::with_capacity(n),
+                        row: Vec::with_capacity(n),
+                        offset: Vec::with_capacity(n),
+                    };
+                    for p in &parts {
+                        q.r.extend(&p[k].r);
+                        q.list.extend(&p[k].list);
+                        q.len.extend(&p[k].len);
+                        q.row.extend(&p[k].row);
+                        q.offset.extend(&p[k].offset);
+                    }
+                    q
+                })
+                .collect();
+            Some((lists, prods, items))
+        });
+        let Some((lists, prods, items)) = built else {
+            return false;
+        };
+        N[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        N[1].fetch_add(items as u64, std::sync::atomic::Ordering::Relaxed);
+        let o = clock(1, || {
+            multiply_shared(
+                &self.al.a,
+                self.al.r.len() as i32 - 1,
+                cols,
+                map,
+                nr,
+                &lists,
+                &prods,
+            )
+            .expect("GPU multiplication")
+        });
+        let words = out.words;
+        let rows: Vec<&[u32]> = o.iter_rows().collect();
+        let dst: Vec<(&mut [u64], &[u32])> = out.v[r0 as usize * words..][..nr * words]
+            .chunks_mut(words)
+            .zip(rows)
+            .collect();
+        dst.into_maybe_par_iter().for_each(|(row, l)| {
+            for (j, &x) in l.iter().enumerate() {
+                row[j / 2] ^= (x as u64) << (32 * (j % 2));
+            }
+            if cols % 64 != 0 {
+                row[words - 1] &= (1 << (cols % 64)) - 1;
+            }
+        });
+        true
+    }
     /// Rows `d(row)`, summed into row `out` each, in the columns given by `map` (all columns without one). `low` includes the higher powers of tau.
     fn apply(
         &self,
@@ -335,7 +583,7 @@ impl Res {
             let (mut size, mut seen) = (0usize, std::collections::HashSet::new());
             while b < rows.len()
                 && rows[b].1 < r0 + maxrows
-                && n < 6_000_000
+                && n < 24_000_000
                 && (b == a || size < 1 << 28)
             {
                 let g = &self.c[s][rows[b].0.g as usize];
@@ -351,6 +599,14 @@ impl Res {
             let chunk = &rows[a..b];
             a = b;
             let nr = (chunk.last().unwrap().1 - r0 + 1) as usize;
+            #[cfg(feature = "gpu")]
+            if chunk.iter().any(|r| r.0.d > 0)
+                && algebra::milnor_algebra::batch::gpu_available()
+                && self.shared(s, chunk, r0, nr, off, map, cols, low, &mut out)
+            {
+                self.units(s, chunk, off, map, low, &mut out);
+                continue;
+            }
             let (prods, units) = clock(0, || {
                 let mut need: Vec<u32> = chunk.iter().map(|r| r.0.g).collect();
                 need.sort();
@@ -758,7 +1014,7 @@ impl Res {
         }
         assert!(e.v.iter().all(|&x| x == 0), "d^2 != 0 at ({s}, {t})");
     }
-    fn add(&mut self, s: usize, t: i32, w: i32, rows: &[Row]) {
+    fn add(&self, s: usize, t: i32, w: i32, rows: &[Row]) {
         let mut by: BTreeMap<u32, (Vec<u16>, Vec<u16>)> = BTreeMap::new();
         for r in rows {
             let e = by.entry(r.g).or_default();
@@ -785,20 +1041,23 @@ impl Res {
                 tg,
                 top: a.len() as u32,
                 low: b.len() as u32,
-                at: self.st.len + o.len() as u64,
+                at: o.len() as u64,
             });
             for x in a.iter().chain(&b) {
                 o.extend(x.to_le_bytes());
             }
         }
-        self.st.append(&o);
+        let at = self.st.append(&o);
+        for b in &mut d {
+            b.at += at;
+        }
         self.c[s].push(Gen { deg: t, w, d });
     }
 }
 
 /// Load the records before the last end-of-degree marker; returns the number of bytes kept and the last finished degree.
 fn load(res: &mut Res) -> std::io::Result<i32> {
-    let total = res.st.len;
+    let total = res.st.len.load(Acquire);
     let mut f = BufReader::with_capacity(1 << 16, res.st.f.try_clone()?);
     f.seek(SeekFrom::Start(0))?;
     let (mut pos, mut kept, mut done) = (0u64, 0u64, 0);
@@ -814,7 +1073,14 @@ fn load(res: &mut Res) -> std::io::Result<i32> {
             let s = r(&mut f, &mut pos)?;
             let deg = r(&mut f, &mut pos)? as i32;
             if s == u32::MAX {
-                for (s, g) in pend.drain(..) {
+                if deg == -1 {
+                    pend.clear();
+                    continue;
+                }
+                let (now, later): (Vec<_>, Vec<_>) =
+                    pend.drain(..).partition(|(_, g)| g.deg <= deg);
+                pend = later;
+                for (s, g) in now {
                     res.c[s].push(g);
                 }
                 kept = pos;
@@ -847,7 +1113,11 @@ fn load(res: &mut Res) -> std::io::Result<i32> {
     go();
     res.st.f.set_len(kept)?;
     res.st.f.seek(SeekFrom::Start(kept))?;
-    res.st.len = kept;
+    res.st.len.store(kept, Release);
+    // Records of degrees begun but not finished are void from here on.
+    if kept > 0 {
+        res.st.append(&[255; 8]);
+    }
     Ok(done)
 }
 
@@ -868,7 +1138,7 @@ fn main() -> anyhow::Result<()> {
     subs.sort_by_key(|s| s.dim);
     let mut res = Res {
         al,
-        c: (0..=tm as usize + 1).map(|_| vec![]).collect(),
+        c: (0..=tm as usize + 1).map(|_| Col::new()).collect(),
         st: {
             let f = std::fs::OpenOptions::new()
                 .create(true)
@@ -889,7 +1159,12 @@ fn main() -> anyhow::Result<()> {
             };
             assert!(map as isize != -1, "mmap failed");
             let len = f.metadata()?.len();
-            Store { f, len, map }
+            Store {
+                f,
+                len: len.into(),
+                lock: Default::default(),
+                map,
+            }
         },
     };
     let done = load(&mut res)?;
@@ -911,11 +1186,37 @@ fn main() -> anyhow::Result<()> {
         subs.len(),
         res.al.dim(tm)
     );
-    for t in done + 1..=tm {
+    // Several degrees at once: (s, t) needs (s, t - 1) and (s - 1, t), so degree t follows t - 1 by one step in s.
+    let progress = std::sync::Mutex::new(vec![0usize; tm as usize + 1]);
+    progress.lock().unwrap()[..=done as usize].fill(usize::MAX);
+    let bell = std::sync::Condvar::new();
+    let wait = |t: i32, s: usize| {
+        let mut g = progress.lock().unwrap();
+        while g[t as usize] < s {
+            g = bell.wait(g).unwrap();
+        }
+    };
+    let tell = |t: i32, s: usize| {
+        progress.lock().unwrap()[t as usize] = s;
+        bell.notify_all();
+    };
+    // A failed check in one worker must end the program, not leave the others waiting.
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |x| {
+        hook(x);
+        std::process::exit(101);
+    }));
+    let workers: usize = std::env::var("CMOT_WORKERS")
+        .ok()
+        .and_then(|x| x.parse().ok())
+        .unwrap_or(6);
+    let next = std::sync::atomic::AtomicI32::new(done + 1);
+    let degree = |t: i32| -> anyhow::Result<()> {
         let tt = Instant::now();
         // The zero signature blocks of d_{s-1}, if they were built with the same subalgebra, and their ranks.
         let mut prev: Option<(usize, BTreeMap<i32, Bits>, BTreeMap<i32, usize>)> = None;
         for s in 1..=t as usize {
+            wait(t - 1, s);
             let mut xs: Vec<(i32, Vec<Row>)> = vec![];
             let bi = subs
                 .iter()
@@ -989,38 +1290,58 @@ fn main() -> anyhow::Result<()> {
                 prev = Some((bi, n, nr));
             }
             if xs.is_empty() {
+                tell(t, s);
                 continue;
             }
             res.lift(s, t, b, &mut xs);
             for (w, x) in &xs {
                 res.add(s, t, *w, x);
             }
+            tell(t, s);
         }
         res.st.f.sync_data()?;
         let mut o = u32::MAX.to_le_bytes().to_vec();
         o.extend((t as u32).to_le_bytes());
         res.st.append(&o);
         res.st.f.sync_data()?;
+        tell(t, usize::MAX);
         if t % 5 == 0 || t == tm || t > 120 {
             let n: usize = res.c.iter().map(|c| c.len()).sum();
             let terms: usize = res
                 .c
                 .iter()
-                .flatten()
+                .flat_map(|c| c.iter())
                 .flat_map(|g| &g.d)
                 .map(|b| b.top as usize + b.low as usize)
                 .sum();
             eprintln!(
-                "t {t}: {:.2} s, total {:.1} s, {n} generators, {terms} terms, clocks extract/products/zero/solve/build/apply/rank/cycles {:?}",
+                "t {t}: {:.2} s, total {:.1} s, {n} generators, {terms} terms, clocks extract/products/zero/solve/build/apply/rank/cycles {:?}, calls/items {:?}",
                 tt.elapsed().as_secs_f64(),
                 start.elapsed().as_secs_f64(),
                 P.iter()
                     .map(|x| x.load(std::sync::atomic::Ordering::Relaxed) / 100_000)
                     .map(|x| x as f64 / 10.)
+                    .collect::<Vec<_>>(),
+                N.iter()
+                    .map(|x| x.load(std::sync::atomic::Ordering::Relaxed))
                     .collect::<Vec<_>>()
             );
         }
-    }
+        Ok(())
+    };
+    std::thread::scope(|sc| {
+        for _ in 0..workers {
+            sc.spawn(|| {
+                loop {
+                    let t = next.fetch_add(1, AcqRel);
+                    if t > tm {
+                        break;
+                    }
+                    degree(t).unwrap();
+                }
+            });
+        }
+    });
     let first: Vec<HashMap<i32, usize>> = res
         .c
         .iter()

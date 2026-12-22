@@ -239,6 +239,39 @@ pub fn multiply_batch(
     cpu_multiply_batch(algebra, num_cols, col_map, num_rows, products)
 }
 
+/// Products `Sq(R) * s` whose right factors are ranges of a shared list, as parallel arrays.
+///
+/// All product degrees must lie in one range `2^n - 1 .. 2^(n+1) - 1` (or below 127), and
+/// `min_degree` be one of them.
+#[derive(Default)]
+pub struct SharedProducts {
+    pub min_degree: i32,
+    /// `R`, as the bits of its [`PPart`].
+    pub r: Vec<u64>,
+    /// Start and length of the terms in the list.
+    pub list: Vec<u32>,
+    pub len: Vec<u32>,
+    pub row: Vec<u32>,
+    pub offset: Vec<u32>,
+}
+
+/// [`multiply_batch`] on the GPU, with every list of terms uploaded only once. `lists` holds basis
+/// elements numbered through all degrees, that is index plus the dimensions of all lower degrees.
+#[cfg(feature = "gpu")]
+pub fn multiply_shared(
+    algebra: &MilnorAlgebra,
+    max_degree: i32,
+    num_cols: usize,
+    col_map: Option<&[u32]>,
+    num_rows: usize,
+    lists: &[u32],
+    products: &[SharedProducts],
+) -> anyhow::Result<BatchOutput> {
+    super::cuda::multiply_shared(
+        algebra, max_degree, num_cols, col_map, num_rows, lists, products,
+    )
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use fp::{prime::TWO, vector::FpVector};

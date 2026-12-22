@@ -37,7 +37,7 @@ use cudarc::{
 
 use super::{
     MilnorAlgebra, PPart,
-    batch::{BatchOutput, BatchProduct, LimbBlock, num_limbs},
+    batch::{BatchOutput, BatchProduct, LimbBlock, SharedProducts, num_limbs},
 };
 use crate::algebra::Algebra;
 
@@ -375,6 +375,92 @@ impl Device {
     }
 }
 
+/// See [`multiply_shared`](super::batch::multiply_shared).
+pub(super) fn multiply_shared(
+    algebra: &MilnorAlgebra,
+    max_degree: i32,
+    num_cols: usize,
+    col_map: Option<&[u32]>,
+    num_rows: usize,
+    lists: &[u32],
+    products: &[SharedProducts],
+) -> anyhow::Result<BatchOutput> {
+    let device = device().context("no device")?;
+    let num_limbs = num_limbs(num_cols);
+    let tables = device.tables(algebra, max_degree, max_degree)?;
+    let stream = device.ctx.per_thread_stream();
+    let len = num_rows * num_limbs;
+    let bytes = 4 * (len + lists.len() + col_map.map_or(0, <[u32]>::len))
+        + products.iter().map(|p| 28 * p.r.len()).sum::<usize>();
+    let _permit = device.budget.acquire(bytes);
+    let map = stream.clone_htod(col_map.unwrap_or(&[0]))?;
+    let lists = stream.clone_htod(lists)?;
+    let mut out = stream.alloc_zeros::<u32>(len.max(1))?;
+    let mut counter = stream.alloc_zeros::<u32>(1)?;
+    let limbs = num_limbs as u32;
+    let out_len = len as u64;
+    for p in products {
+        // Launches of at most 2^31 items, each counting its items from 0.
+        let mut a = 0;
+        while a < p.r.len() {
+            let mut start = Vec::with_capacity(p.r.len() - a);
+            let mut items = 0u32;
+            let mut b = a;
+            while b < p.r.len() && (b == a || items + p.len[b] <= 1 << 31) {
+                start.push(items);
+                items += p.len[b];
+                b += 1;
+            }
+            let kernel = &device.kernels[width_for_degree(p.min_degree) - WIDTHS.start()];
+            let start = stream.clone_htod(&start)?;
+            let r = stream.clone_htod(&p.r[a..b])?;
+            let base: Vec<u32> = p.row[a..b].iter().map(|&x| x * limbs).collect();
+            let base = stream.clone_htod(&base)?;
+            let offset = stream.clone_htod(&p.offset[a..b])?;
+            let list = stream.clone_htod(&p.list[a..b])?;
+            stream.memset_zeros(&mut counter)?;
+            let cfg = LaunchConfig {
+                grid_dim: (kernel.grid.min(items.div_ceil(THREADS)).max(1), 1, 1),
+                block_dim: (THREADS, 1, 1),
+                shared_mem_bytes: kernel.shared_bytes as u32,
+            };
+            let map_len = col_map.map_or(0, <[u32]>::len) as u32;
+            let use_map = u32::from(col_map.is_some());
+            let num_prods = (b - a) as u32;
+            let mut builder = stream.launch_builder(&kernel.function);
+            builder
+                .arg(&tables.pp)
+                .arg(&lists)
+                .arg(&start)
+                .arg(&r)
+                .arg(&base)
+                .arg(&offset)
+                .arg(&tables.g)
+                .arg(&tables.xi)
+                .arg(&mut out)
+                .arg(&map)
+                .arg(&map_len)
+                .arg(&use_map)
+                .arg(&items)
+                .arg(&mut counter)
+                .arg(&tables.width)
+                .arg(&limbs)
+                .arg(&out_len)
+                .arg(&list)
+                .arg(&num_prods);
+            // SAFETY: as in `Launch::block`; the caller's lists cover every product's range.
+            unsafe { builder.launch(cfg) }?;
+            LAUNCHES.fetch_add(1, Ordering::Relaxed);
+            a = b;
+        }
+    }
+    let mut host = device.pinned.take(len)?;
+    let dst = &mut host.buf.as_mut().unwrap().0.as_mut_slice()?[..len];
+    stream.memcpy_dtoh(&out.slice(..len), dst)?;
+    stream.synchronize()?;
+    Ok(BatchOutput::from_blocks(vec![Box::new(host)], num_limbs))
+}
+
 /// The Milnor basis and the seqno tables, on the device.
 struct Tables {
     /// The seqno tables cover products of degree at most this.
@@ -543,7 +629,9 @@ impl Launch<'_> {
                     .arg(&mut counter)
                     .arg(&t.width)
                     .arg(&num_limbs)
-                    .arg(&out_len);
+                    .arg(&out_len)
+                    .arg(&prod_row_base)
+                    .arg(&0u32);
                 // SAFETY: the arguments match the kernel's parameters in order and type, and every
                 // array is as long as the kernel indexes it: items and products by construction,
                 // `out` checked against `out_len` and `num_limbs`, `pp` by the basis covering
