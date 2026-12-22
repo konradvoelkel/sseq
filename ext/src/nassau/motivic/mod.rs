@@ -17,6 +17,7 @@ mod products;
 mod progress;
 mod store;
 mod subalgebra;
+mod tables;
 mod yoneda;
 
 use bit_matrix::BitMatrix;
@@ -26,6 +27,7 @@ use products::Columns;
 use progress::Progress;
 use store::{Generator, NewBlock, Store, Terms};
 use subalgebra::Subalgebra;
+pub use tables::{Ring, Tables};
 pub use yoneda::{ChainMap, MasseyProduct, Multiplier};
 
 /// The columns of a matrix split by weight start at multiples of this, the bits of a word, so
@@ -484,6 +486,20 @@ impl Resolution {
         (0..)
             .zip(self.generators[s].iter())
             .take_while(move |(_, g)| g.degree <= t)
+    }
+
+    /// The generators of $C_s$ of degree `min_t` to `max_t`, with their positions.
+    fn generators_between(
+        &self,
+        s: usize,
+        min_t: i32,
+        max_t: i32,
+    ) -> impl Iterator<Item = (u32, &Generator)> {
+        let generators = &self.generators[s];
+        let first = generators.partition_point(|g| g.degree < min_t);
+        (first..generators.len())
+            .map(|i| (i as u32, &generators[i]))
+            .take_while(move |(_, g)| g.degree <= max_t)
     }
 
     /// Where the basis elements on each generator of $C_s$ start in degree `t`, and the dimension.

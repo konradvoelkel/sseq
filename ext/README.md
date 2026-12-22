@@ -73,7 +73,7 @@ In particular, we highlight the following notable functionality:
 * Unstable Adams E2 term for spheres (see the `unstable_chart` example)
 * The C-motivic Adams E2 term for the sphere, on a GPU if there is one (see the
   `cmot` example), and products and Massey products in it
-  and in that of the cofiber of $\tau$ (see `cmot_products`)
+  and in that of the cofiber of $\tau$ (see `cmot_products` and `cmot_tables`)
 
 
 ## Library documentation

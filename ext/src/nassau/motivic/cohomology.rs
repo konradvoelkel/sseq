@@ -300,6 +300,34 @@ impl Resolution {
         })
     }
 
+    /// The class of a cocycle as a sum of multiples of `classes`, the [`Self::classes`] of its
+    /// bidegree: the index and the power of $\tau$ of each term.
+    ///
+    /// # Panics
+    ///
+    /// If `x` is not a cocycle.
+    pub fn express(&self, x: &Cochain, classes: &[Class]) -> Vec<(usize, u32)> {
+        let echelon = Echelon::new(self, x.degree.s());
+        let leading: Vec<Option<u32>> = classes
+            .iter()
+            .map(|class| echelon.leading(&class.cocycle.positions))
+            .collect();
+        let mut rest = x.positions.clone();
+        let mut terms = vec![];
+        while let Some(i) = echelon.leading(&rest) {
+            let index = leading.iter().position(|&j| j == Some(i));
+            let index = index.expect("only cocycles have a class");
+            let Class { cocycle, torsion } = &classes[index];
+            let power = (cocycle.weight - x.weight) as u32;
+            if torsion.is_none_or(|torsion| power < torsion) {
+                terms.push((index, power));
+            }
+            add(&mut rest, &cocycle.positions);
+        }
+        terms.sort_unstable();
+        terms
+    }
+
     /// A basis of `Ext` for the cofiber of $\tau$ in a bidegree: its generators.
     pub fn cofiber_classes(&self, degree: Bidegree) -> impl Iterator<Item = Cochain> {
         self.positions(degree).map(move |i| Cochain {

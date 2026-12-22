@@ -310,6 +310,48 @@ fn cofiber_products_agree_with_the_standard_algorithm() {
     assert!(num_nonzero > 100);
 }
 
+/// The products by $h_i$ that the differentials give are those of the chain maps.
+#[test]
+fn products_by_h_i() {
+    let Ring { resolution: r } = Ring::new(36);
+    let mut num_nonzero = 0;
+    for (multiplier, classes) in [
+        (Multiplier::new(&r), sphere_classes(&r, 28)),
+        (Multiplier::for_cofiber(&r), cofiber_classes(&r, 28)),
+    ] {
+        for i in 0..5 {
+            let h = r.cofiber_classes(Bidegree::s_t(1, 1 << i)).next().unwrap();
+            for x in classes.iter().filter(|x| x.degree().t() + (1 << i) <= 36) {
+                let product = multiplier.product(&h, &multiplier.chain_map(x, h.degree()));
+                assert!(agree(&multiplier, &multiplier.times_h(x, i), &product));
+                num_nonzero += usize::from(multiplier.cobound(&product).is_none());
+            }
+        }
+    }
+    assert!(num_nonzero > 100);
+}
+
+/// A cocycle is the sum of classes that [`Resolution::express`] gives.
+#[test]
+fn cocycles_are_sums_of_classes() {
+    let Ring { resolution: r } = Ring::new(36);
+    let multiplier = Multiplier::new(&r);
+    let maps = chain_maps(&multiplier, &sphere_classes(&r, 18), 18);
+    for x in &maps {
+        for y in &maps {
+            let product = multiplier.product(x.class(), y);
+            let classes = r.classes(product.degree());
+            let mut rest = product.clone();
+            for (index, power) in r.express(&product, &classes) {
+                let Class { cocycle, torsion } = &classes[index];
+                assert!(torsion.is_none_or(|torsion| power < torsion));
+                rest.add(&cocycle.times_tau(power));
+            }
+            assert!(r.cobound(&rest).is_some());
+        }
+    }
+}
+
 /// Brackets from table 16 of Isaksen's [Stable stems](https://arxiv.org/abs/1407.8418).
 #[test]
 fn massey_products() {

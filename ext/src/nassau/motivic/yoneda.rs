@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    ops::RangeInclusive,
     sync::{Arc, Mutex},
 };
 
@@ -15,6 +16,7 @@ use super::{
     cohomology::{Class, Cochain, Echelon},
     numbered,
     products::Columns,
+    square,
     store::Terms,
 };
 
@@ -275,11 +277,24 @@ impl<'a> Multiplier<'a> {
 
     /// The terms of the differential of a generator of $C_s$ on which a map with these values is
     /// not zero.
-    fn differential(&self, s: usize, position: u32, values: &Values) -> Element {
+    ///
+    /// `support` contains the positions that have a value.
+    fn differential(
+        &self,
+        s: usize,
+        position: u32,
+        values: &Values,
+        support: &RangeInclusive<u32>,
+    ) -> Element {
         let r = self.resolution;
         let g = &r.generators[s][position as usize];
-        g.differential
+        // The blocks are in order of their targets.
+        let first = g
+            .differential
+            .partition_point(|block| block.target < *support.start());
+        g.differential[first..]
             .iter()
+            .take_while(|block| block.target <= *support.end())
             .filter(|block| values.contains_key(&block.target))
             .flat_map(|block| {
                 let degree = g.degree - r.degree(s - 1, block.target);
@@ -314,17 +329,18 @@ impl<'a> Multiplier<'a> {
         let max_t = (start.degree.t() + bound.t()).min(r.max_degree());
         for k in 1..=bound.s() as usize {
             let mut values = Values::default();
+            let min = map[k - 1].keys().min().copied().unwrap_or(1);
+            let max = map[k - 1].keys().max().copied().unwrap_or(0);
+            let support = min..=max;
             let s = (start.degree.s() + k as i32) as usize;
             if s < r.generators.len() {
-                for (i, g) in r.generators_through(s, max_t) {
+                // In smaller degrees the target is zero.
+                let min_t = start.degree.t() + k as i32;
+                for (i, g) in r.generators_between(s, min_t, max_t) {
                     let t = g.degree - start.degree.t();
-                    if t < k as i32 {
-                        // This part of $C_k$ is zero.
-                        continue;
-                    }
                     let (offsets, dimension) = r.offsets(k - 1, t);
                     let mut x = vec![0; dimension.div_ceil(64)];
-                    let boundary = self.differential(s, i, &map[k - 1]);
+                    let boundary = self.differential(s, i, &map[k - 1], &support);
                     self.apply(&map[k - 1], &boundary, &offsets, &mut x);
                     add_error(k, i, &offsets, &mut x);
                     if x.iter().any(|&word| word != 0) {
@@ -389,6 +405,47 @@ impl<'a> Multiplier<'a> {
         assert!(y.reaches(x.degree), "the chain map ends too early");
         debug_assert!(self.is_cocycle(x), "only cocycles have products");
         self.compose(x, &y.map, &y.class)
+    }
+
+    /// The product of the cocycle `x` with $h_i$, for any `i`.
+    ///
+    /// This needs no chain map, since the terms $Sq^{2^i}$ of the differentials give it.
+    ///
+    /// # Panics
+    ///
+    /// If the product is beyond the resolution.
+    pub fn times_h(&self, x: &Cochain, i: u32) -> Cochain {
+        let r = self.resolution;
+        let square_degree = 1 << i;
+        let degree = x.degree + Bidegree::s_t(1, square_degree);
+        assert!(
+            degree.t() <= r.max_degree(),
+            "the product is beyond the resolution"
+        );
+        let square = square(&r.operations.algebra, square_degree);
+        let weight = x.weight + r.operations.weight(square_degree, square);
+        let square = &(square as u16);
+        let is_hit = |&position: &u32| {
+            let g = &r.generators[degree.s() as usize][position as usize];
+            if self.terms == Terms::ModTau && g.weight != weight {
+                return false;
+            }
+            let has_square = |target: &&u32| {
+                let block = g.differential.binary_search_by_key(target, |b| &b.target);
+                block.is_ok_and(|block| {
+                    let block = &g.differential[block];
+                    let terms = r.store.terms(block, Terms::Lifted);
+                    let (mod_tau, multiples) = terms.split_at(block.len(Terms::ModTau));
+                    mod_tau.binary_search(square).is_ok() || multiples.binary_search(square).is_ok()
+                })
+            };
+            x.positions.iter().filter(has_square).count() % 2 == 1
+        };
+        Cochain {
+            degree,
+            weight,
+            positions: r.positions(degree).filter(is_hit).collect(),
+        }
     }
 
     /// The Massey product $\langle a, b, c \rangle$ of a cocycle and the classes of two chain
