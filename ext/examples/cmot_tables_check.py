@@ -113,8 +113,8 @@ def main() -> None:
         checked[what] += 1
         problems[what] += not good
 
-    for name, count in manifest["rows"].items():
-        check("number of rows", sum(1 for _ in rows(directory / name)) == count)
+    for name, num_rows in manifest["rows"].items():
+        check("number of rows", sum(1 for _ in rows(directory / name)) == num_rows)
     sphere = Ring(directory / "sphere.csv")
     cofiber = Ring(directory / "cofiber.csv")
     to_cofiber = {
@@ -146,8 +146,8 @@ def main() -> None:
         if torsion is not None:
             count[stem + 1, filtration - 1, weight - torsion] += 1
     other = Counter((n, s, weight) for (n, s, _), weight in cofiber.weights.items())
-    for degree in count.keys() | other.keys():
-        check("exactness", count[degree] == other[degree])
+    for tridegree in count.keys() | other.keys():
+        check("exactness", count[tridegree] == other[tridegree])
 
     for (stem, filtration, index), value in to_cofiber.items():
         bidegree, above = (stem, filtration), (stem - 1, filtration + 1)
