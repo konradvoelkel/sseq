@@ -1,106 +1,191 @@
-"""Ext over F_2[tau], with the products by the h_i, from the output of `cmot`.
+"""Decompose the output of the example `cmot` into cyclic modules, with products by h_i.
 
-    python3 cmot_table.py table.txt > ext.csv
+    cargo run --release --example cmot -- 60 > resolution.txt
+    python3 examples/cmot_table.py resolution.txt > ext.csv
 
-One line per class of a decomposition into cyclic F_2[tau]-modules: stem, Adams filtration, index, weight, the power of tau that kills the class
-(empty for a free summand), and for i = 0, 1, .. the product by h_i as a sum of terms `tau^p*index`, the index counting the classes of the target
-bidegree. At tau = 1 the free summands give the classical Ext groups.
+There is one line per class of a basis of Ext over F_2[tau]: the stem, the filtration, the
+index in the bidegree, the weight, the power of tau that kills the class (empty for a free
+summand), and for each i the product by h_i, as a sum of terms `tau^p*index`. The index counts
+the classes of the target bidegree. A `?` is a product past the end of the resolution.
 
-Method: setting tau = 1 turns a homogeneous element into a set of generators, its weight being at most the least weight of these. So the dual
-complex is a filtered complex over F_2, and the decomposition is its barcode. A set is stored as an integer, the bits sorted by falling weight.
+Setting tau = 1 turns a homogeneous cochain into a set of generators, and its weight is at most
+the least weight in the set. So the cochain complex becomes a filtered complex over F_2, and the
+decomposition is its barcode. The free summands are classical Ext.
 """
-import sys
+
+import argparse
 from collections import defaultdict
+from dataclasses import dataclass
+from typing import Optional
 
 
-class Classes:
-    """The cohomology in one bidegree: a basis by leading (highest) bit."""
+@dataclass
+class Summand:
+    """A class of the basis, generating one cyclic summand."""
+
+    # The bits are generators of the bidegree, in the order of `Cochains`.
+    cocycle: int
+    # The power of tau that kills the class, or `None`.
+    torsion: Optional[int]
+
+
+class Cochains:
+    """The cochains in one bidegree and, once `decompose` has run, their cohomology.
+
+    A cochain is an integer whose bits are the generators in order of falling weight, so that its
+    leading bit determines the largest weight it lives in.
+    """
 
     def __init__(self, weights):
-        self.order = sorted(range(len(weights)), key=lambda j: (-weights[j], j))
-        self.bit = {j: b for b, j in enumerate(self.order)}
-        self.w = [weights[j] for j in self.order]
-        self.pivot = {}  # leading bit -> (cocycle, power of tau or None, index)
+        """`weights` has the weight of each generator, by index."""
+        order = sorted(weights, key=lambda generator: (-weights[generator], generator))
+        self.bits = {generator: bit for bit, generator in enumerate(order)}
+        self.weights = [weights[generator] for generator in order]
+        # The basis, by leading bit. The index of a class is its place in order of this.
+        self.summands = {}
 
-    def express(self, x, weight):
-        """The class of the cocycle x in the given weight: the terms (power of tau, index)."""
-        out = []
-        while x:
-            b = x.bit_length() - 1
-            cocycle, kill, index = self.pivot[b]
-            p = self.w[b] - weight
-            assert p >= 0
-            if kill is None or p < kill:
-                out.append((p, index))
-            x ^= cocycle
-        return sorted(out, key=lambda y: y[1])
+    def basis(self):
+        """The leading bits and classes of the basis, in order."""
+        return sorted(self.summands.items())
+
+    def express(self, cocycle, weight):
+        """The class of a cocycle of the given weight, as pairs (power of tau, index)."""
+        indices = {bit: index for index, bit in enumerate(sorted(self.summands))}
+        terms = []
+        while cocycle:
+            bit = leading_bit(cocycle)
+            summand = self.summands[bit]
+            power = self.weights[bit] - weight
+            assert power >= 0, "the cocycle does not have this weight"
+            if summand.torsion is None or power < summand.torsion:
+                terms.append((power, indices[bit]))
+            cocycle ^= summand.cocycle
+        return sorted(terms, key=lambda term: term[1])
 
 
-def main(path):
-    weights, delta, h = defaultdict(dict), defaultdict(list), defaultdict(list)
-    for line in open(path):
-        p = line.split()
-        if p[0] == "G":
-            s, t, k, w = map(int, p[1:])
-            weights[s, t][k] = w
-        elif p[0] == "D":
-            s, t, k, j, _ = map(int, p[1:])
-            delta[s - 1, t].append((j, k))
-        elif p[0] == "H":
-            i, s, t, k, j, _ = map(int, p[1:])
-            h[i, s - 1, t - 2**i].append((j, k))
-    ext = {key: Classes([w[k] for k in range(len(w))]) for key, w in weights.items()}
+def leading_bit(cochain):
+    return cochain.bit_length() - 1
 
-    def images(pairs, source, target):
-        out = [0] * len(source.w)
-        for j, k in pairs:
-            out[source.bit[j]] ^= 1 << target.bit[k]
-        return out
 
-    # Reduce the coboundaries, from the highest weight down.
-    for (s, t), source in ext.items():
-        target = ext.get((s + 1, t))
-        columns = images(delta[s, t], source, target) if target else [0] * len(source.w)
+def linear_map(pairs, source, target):
+    """The images of the bits of `source` under a map given by pairs of generators."""
+    images = [0] * len(source.weights)
+    for j, k in pairs:
+        images[source.bits[j]] ^= 1 << target.bits[k]
+    return images
+
+
+def apply(images, cochain):
+    """The image of a cochain under a map given by the images of the bits."""
+    out = 0
+    for bit, image in enumerate(images):
+        if cochain >> bit & 1:
+            out ^= image
+    return out
+
+
+def parse(lines):
+    """Read the output of `cmot`.
+
+    This returns the cochains by bidegree (s, t), the coboundary out of each bidegree, and the
+    products by h_i by (i, s, t), both as pairs of generators of the source and the target.
+    """
+    weights, coboundaries, products = (
+        defaultdict(dict),
+        defaultdict(list),
+        defaultdict(list),
+    )
+    for line in lines:
+        kind, *numbers = line.split()
+        if kind == "G":
+            s, t, k, weight = map(int, numbers)
+            weights[s, t][k] = weight
+        elif kind == "D":
+            s, t, k, j, _ = map(int, numbers)
+            coboundaries[s - 1, t].append((j, k))
+        elif kind == "H":
+            i, s, t, k, j, _ = map(int, numbers)
+            products[i, s - 1, t - 2**i].append((j, k))
+    cochains = {bidegree: Cochains(w) for bidegree, w in weights.items()}
+    return cochains, coboundaries, products
+
+
+def decompose(cochains, coboundaries):
+    """Find the cohomology in all bidegrees."""
+    for (s, t), source in cochains.items():
+        target = cochains.get((s + 1, t))
+        if target:
+            images = linear_map(coboundaries[s, t], source, target)
+        else:
+            images = [0] * len(source.weights)
+        # Reduce the coboundaries of the bits, from the highest weight down.
         reduced = {}
-        for b, y in enumerate(columns):
-            x = 1 << b
-            while y and (c := y.bit_length() - 1) in reduced:
-                y, x = y ^ reduced[c][0], x ^ reduced[c][1]
-            if y:
-                c = y.bit_length() - 1
-                reduced[c] = (y, x)
-                target.pivot[c] = (y, target.w[c] - source.w[b], None)
+        for bit, image in enumerate(images):
+            cochain = 1 << bit
+            while image and leading_bit(image) in reduced:
+                other_image, other = reduced[leading_bit(image)]
+                image ^= other_image
+                cochain ^= other
+            if image:
+                leading = leading_bit(image)
+                reduced[leading] = (image, cochain)
+                torsion = target.weights[leading] - source.weights[bit]
+                target.summands[leading] = Summand(image, torsion)
             else:
-                source.pivot.setdefault(b, (x, None, None))
-    # Coboundaries win over the cocycles with the same leading bit, whatever the order above.
-    for key, c in ext.items():
-        names = [b for b in sorted(c.pivot)]
-        for index, b in enumerate(names):
-            c.pivot[b] = (*c.pivot[b][:2], index)
+                # If a coboundary has the same leading bit, it generates the summand.
+                source.summands.setdefault(bit, Summand(cochain, None))
 
-    top = max((i for i, _, _ in h), default=-1)
-    print("stem,filtration,index,weight,tau_torsion," + ",".join(f"h{i}" for i in range(top + 1)))
-    last = max(t for _, t in ext)
-    for (s, t), c in sorted(ext.items(), key=lambda y: (y[0][1] - y[0][0], y[0][0])):
+
+def table(lines):
+    """The lines of the table for the given lines of output of `cmot`."""
+    cochains, coboundaries, products = parse(lines)
+    decompose(cochains, coboundaries)
+    squares = range(max((i for i, _, _ in products), default=-1) + 1)
+    max_degree = max(t for _, t in cochains)
+
+    header = ["stem", "filtration", "index", "weight", "tau_torsion"]
+    yield ",".join(header + [f"h{i}" for i in squares])
+    for s, t in sorted(
+        cochains, key=lambda bidegree: (bidegree[1] - bidegree[0], bidegree[0])
+    ):
+        source = cochains[s, t]
         maps = {}
-        for i in range(top + 1):
-            target = ext.get((s + 1, t + 2**i))
-            if target and (i, s, t) in h:
-                maps[i] = images(h[i, s, t], c, target), target, 2**i // 2
-        for b in sorted(c.pivot):
-            x, kill, index = c.pivot[b]
-            cells = []
-            for i in range(top + 1):
-                y = 0
+        for i in squares:
+            if (i, s, t) in products:
+                target = cochains[s + 1, t + 2**i]
+                maps[i] = linear_map(products[i, s, t], source, target), target
+        for index, (bit, summand) in enumerate(source.basis()):
+            weight = source.weights[bit]
+            row = [
+                t - s,
+                s,
+                index,
+                weight,
+                "" if summand.torsion is None else summand.torsion,
+            ]
+            for i in squares:
                 if i in maps:
-                    for d in range(x.bit_length()):
-                        if x >> d & 1:
-                            y ^= maps[i][0][d]
-                    terms = maps[i][1].express(y, c.w[b] + maps[i][2])
-                    cells.append("+".join(f"tau^{p}*{n}" if p else str(n) for p, n in terms))
+                    images, target = maps[i]
+                    # The weight of h_i is 2^(i-1), and that of h_0 is 0.
+                    product = target.express(
+                        apply(images, summand.cocycle), weight + 2**i // 2
+                    )
+                    row.append(
+                        "+".join(f"tau^{p}*{n}" if p else str(n) for p, n in product)
+                    )
                 else:
-                    cells.append("" if t + 2**i <= last else "?")
-            print(f"{t - s},{s},{index},{c.w[b]},{'' if kill is None else kill}," + ",".join(cells))
+                    row.append("" if t + 2**i <= max_degree else "?")
+            yield ",".join(map(str, row))
 
 
-main(sys.argv[1])
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "resolution", type=argparse.FileType(), help="the output of cmot"
+    )
+    for line in table(parser.parse_args().resolution):
+        print(line)
+
+
+if __name__ == "__main__":
+    main()
