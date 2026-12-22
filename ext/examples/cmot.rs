@@ -25,18 +25,19 @@
 //! `H i s t k j p` says that this differential contains `tau^p Sq^{2^i} g_j`, now with `g_j` the `j`-th generator of `(s - 1, t - 2^i)`: these
 //! terms give the products by `h_i` (the connecting map of the extension of trivial modules that `Sq^{2^i}` defines). The Smith normal form of these gives Ext over `F_2[tau]`:
 //! see `cmot_table.py`.
-use algebra::{
-    Algebra, MilnorAlgebra,
-    milnor_algebra::batch::{BatchProduct, COL_MAP_DROP, multiply_batch},
-};
-use fp::{matrix::Matrix, prime::TWO, vector::FpVector};
-use maybe_rayon::prelude::*;
 use std::{
     collections::{BTreeMap, HashMap},
     io::{BufReader, Read, Seek, SeekFrom, Write},
     sync::Arc,
     time::Instant,
 };
+
+use algebra::{
+    Algebra, MilnorAlgebra,
+    milnor_algebra::batch::{BatchProduct, COL_MAP_DROP, multiply_batch},
+};
+use fp::{matrix::Matrix, prime::TWO, vector::FpVector};
+use maybe_rayon::prelude::*;
 
 type Masks = Vec<u32>;
 /// Operations of one degree by (weight, signature), as basis indices.
@@ -68,6 +69,7 @@ impl Store {
         // SAFETY: the range lies inside the file, which only grows while this process runs.
         unsafe { std::slice::from_raw_parts(self.map.add(b.at as usize) as *const u16, n) }
     }
+
     /// Append a record and return its position.
     fn append(&self, x: &[u8]) -> u64 {
         let _l = self.lock.lock().unwrap();
@@ -91,6 +93,7 @@ impl Col {
             n: Default::default(),
         }
     }
+
     /// Only one thread at a time may append: the schedule gives (s, t) to one, after (s, t - 1).
     fn push(&self, g: Gen) {
         let n = self.n.load(Acquire);
@@ -102,6 +105,7 @@ impl Col {
 }
 impl std::ops::Deref for Col {
     type Target = [Gen];
+
     fn deref(&self) -> &[Gen] {
         // SAFETY: the first n slots are written and never change.
         unsafe { std::slice::from_raw_parts(self.p, self.n.load(Acquire)) }
@@ -186,6 +190,7 @@ impl Alg {
             }
         }
     }
+
     fn dim(&self, d: i32) -> usize {
         if d < 0 { 0 } else { self.r[d as usize].len() }
     }
@@ -253,6 +258,7 @@ impl Sub {
             ops: vec![],
         }
     }
+
     fn fill(&mut self, m: &[u32], al: &Alg) {
         let mut sigs = std::collections::BTreeSet::new();
         for rs in al.r.iter() {
@@ -299,6 +305,7 @@ impl Bits {
     fn row(&self, i: usize) -> &[u64] {
         &self.v[i * self.words..(i + 1) * self.words]
     }
+
     fn matrix(&self) -> Matrix {
         Matrix::from_rows(
             TWO,
@@ -308,6 +315,7 @@ impl Bits {
             self.cols,
         )
     }
+
     fn rank(&self) -> usize {
         if self.rows == 0 || self.cols == 0 {
             0
@@ -355,6 +363,7 @@ impl Res {
             .collect();
         (v, o)
     }
+
     fn select(&self, s: usize, t: i32, b: &Sub, w: i32, sig: u64, mut f: impl FnMut(Row)) {
         for (g, x) in self.c[s].iter().enumerate() {
             if x.deg > t {
@@ -368,6 +377,7 @@ impl Res {
             }
         }
     }
+
     /// The rows with trivial operation, which are copies of differentials.
     #[cfg(feature = "gpu")]
     fn units(
@@ -391,6 +401,7 @@ impl Res {
             }
         }
     }
+
     /// The other rows on the GPU, each list of terms sent once. False if there is too little to do.
     #[cfg(feature = "gpu")]
     fn shared(
@@ -553,6 +564,7 @@ impl Res {
         });
         true
     }
+
     /// Rows `d(row)`, summed into row `out` each, in the columns given by `map` (all columns without one). `low` includes the higher powers of tau.
     fn apply(
         &self,
@@ -686,6 +698,7 @@ impl Res {
         }
         out
     }
+
     /// The matrix of d_s modulo tau on zero signatures, one block per weight.
     fn zero_blocks(&self, s: usize, t: i32, b: &Sub) -> BTreeMap<i32, Bits> {
         let mut rows: BTreeMap<i32, Vec<Row>> = BTreeMap::new();
@@ -749,6 +762,7 @@ impl Res {
         }
         out
     }
+
     /// All basis elements of zero signature, generators in order.
     fn sorted(&self, s: usize, t: i32, b: &Sub, mut f: impl FnMut(i32, Row)) {
         for (g, x) in self.c[s].iter().enumerate() {
@@ -1014,6 +1028,7 @@ impl Res {
         }
         assert!(e.v.iter().all(|&x| x == 0), "d^2 != 0 at ({s}, {t})");
     }
+
     fn add(&self, s: usize, t: i32, w: i32, rows: &[Row]) {
         let mut by: BTreeMap<u32, (Vec<u16>, Vec<u16>)> = BTreeMap::new();
         for r in rows {
@@ -1315,7 +1330,8 @@ fn main() -> anyhow::Result<()> {
                 .map(|b| b.top as usize + b.low as usize)
                 .sum();
             eprintln!(
-                "t {t}: {:.2} s, total {:.1} s, {n} generators, {terms} terms, clocks extract/products/zero/solve/build/apply/rank/cycles {:?}, calls/items {:?}",
+                "t {t}: {:.2} s, total {:.1} s, {n} generators, {terms} terms, clocks \
+                 extract/products/zero/solve/build/apply/rank/cycles {:?}, calls/items {:?}",
                 tt.elapsed().as_secs_f64(),
                 start.elapsed().as_secs_f64(),
                 P.iter()
