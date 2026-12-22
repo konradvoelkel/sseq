@@ -49,6 +49,7 @@ zarrs = { version = "0.23", default-features = false, features = ["sharding", "c
 
 [target.'cfg(unix)'.dependencies]
 ctrlc = { version = "3", features = ["termination"] }
+memmap2 = "0.9.12"
 
 [dev-dependencies]
 expect-test = "1.5.1"
@@ -71,8 +72,9 @@ concurrent = [
 odd-primes = ["fp/odd-primes", "algebra/odd-primes", "sseq/odd-primes"]
 logging = []
 nassau = []
-# Dispatch large p=2 matrix products to the Hopper GPU backend via `fp`.
-gpu = ["fp/gpu"]
+# Dispatch large p=2 matrix products to the Hopper GPU backend via `fp`, and large batches of
+# Milnor products to the GPU via `algebra`.
+gpu = ["fp/gpu", "algebra/gpu"]
 
 [workspace]
 members = [
