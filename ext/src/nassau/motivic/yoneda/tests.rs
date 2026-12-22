@@ -1,4 +1,7 @@
+use sseq::coordinates::BidegreeGenerator;
+
 use super::*;
+use crate::{chain_complex::ChainComplex, ext_algebra::ExtAlgebra, utils::construct_standard};
 
 /// The classes and products of a resolution of its own.
 struct Ring {
@@ -100,45 +103,211 @@ fn coboundaries_are_zero() {
     }
 }
 
-/// The product is commutative and associative, though the two sides come from different maps.
-#[test]
-fn commutative_and_associative() {
-    let ring = Ring::new(36);
-    let r = &ring.resolution;
-    let multiplier = Multiplier::new(r);
-    let classes: Vec<Cochain> = (1..=18)
-        .flat_map(|t| (1..=t).flat_map(move |s| r.classes(Bidegree::s_t(s, t))))
+/// Representatives for generators of `Ext` for the sphere in positive degrees up to `max_t`.
+fn sphere_classes(resolution: &Resolution, max_t: i32) -> Vec<Cochain> {
+    bidegrees(max_t)
+        .flat_map(|b| resolution.classes(b))
         .map(|class| class.cocycle)
-        .collect();
-    let bound = Bidegree::s_t(18, 18);
-    let maps: Vec<ChainMap> = classes
-        .iter()
-        .map(|x| multiplier.chain_map(x, bound))
-        .collect();
+        .collect()
+}
+
+/// A basis of `Ext` for the cofiber of $\tau$ in positive degrees up to `max_t`.
+fn cofiber_classes(resolution: &Resolution, max_t: i32) -> Vec<Cochain> {
+    bidegrees(max_t)
+        .flat_map(|b| resolution.cofiber_classes(b))
+        .collect()
+}
+
+/// The bidegrees of positive degree up to `max_t` in which there can be generators.
+fn bidegrees(max_t: i32) -> impl Iterator<Item = Bidegree> {
+    (1..=max_t).flat_map(|t| (1..=t).map(move |s| Bidegree::s_t(s, t)))
+}
+
+/// The chain maps of all classes, for products with cochains of degree up to `max_t`.
+fn chain_maps(multiplier: &Multiplier, classes: &[Cochain], max_t: i32) -> Vec<ChainMap> {
+    let bound = Bidegree::s_t(max_t, max_t);
+    let map = |x| multiplier.chain_map(x, bound);
+    classes.iter().map(map).collect()
+}
+
+/// Whether two cocycles of the same degree and weight agree in `Ext`.
+fn agree(multiplier: &Multiplier, x: &Cochain, y: &Cochain) -> bool {
+    let mut sum = x.clone();
+    sum.add(y);
+    multiplier.cobound(&sum).is_some()
+}
+
+/// Assert that the products of classes are commutative, and those of small ones associative,
+/// though the two sides come from different maps.
+fn assert_ring(multiplier: &Multiplier, classes: &[Cochain]) {
+    let maps = chain_maps(multiplier, classes, 18);
     let mut num_nonzero = 0;
-    for (x, fx) in classes.iter().zip(&maps) {
-        for (y, fy) in classes.iter().zip(&maps) {
-            let xy = multiplier.product(x, fy);
-            assert!(ring.agree(&xy, &multiplier.product(y, fx)));
-            num_nonzero += usize::from(!ring.is_zero(&xy));
+    for fx in &maps {
+        for fy in &maps {
+            let xy = multiplier.product(fx.class(), fy);
+            assert!(agree(multiplier, &xy, &multiplier.product(fy.class(), fx)));
+            num_nonzero += usize::from(multiplier.cobound(&xy).is_none());
         }
     }
     assert!(num_nonzero > 100);
 
-    let small = classes
-        .iter()
-        .zip(&maps)
-        .filter(|(x, _)| x.degree().t() <= 9);
-    for (x, _) in small.clone() {
-        for (y, fy) in small.clone() {
+    let small = maps.iter().filter(|x| x.class().degree().t() <= 9);
+    for x in small.clone().map(ChainMap::class) {
+        for fy in small.clone() {
             let xy = multiplier.product(x, fy);
-            for (_, fz) in small.clone() {
-                let yz = multiplier.chain_map(&multiplier.product(y, fz), x.degree());
+            for fz in small.clone() {
+                let yz = multiplier.chain_map(&multiplier.product(fy.class(), fz), x.degree());
                 let left = multiplier.product(&xy, fz);
-                assert!(ring.agree(&left, &multiplier.product(x, &yz)));
+                assert!(agree(multiplier, &left, &multiplier.product(x, &yz)));
             }
         }
     }
+}
+
+#[test]
+fn ext_of_the_sphere_is_a_ring() {
+    let Ring { resolution } = Ring::new(36);
+    assert_ring(
+        &Multiplier::new(&resolution),
+        &sphere_classes(&resolution, 18),
+    );
+}
+
+#[test]
+fn ext_of_the_cofiber_is_a_ring() {
+    let Ring { resolution } = Ring::new(36);
+    assert_ring(
+        &Multiplier::for_cofiber(&resolution),
+        &cofiber_classes(&resolution, 18),
+    );
+}
+
+/// The two maps and $\tau$ form a long exact sequence.
+#[test]
+fn cofiber_sequence_is_exact() {
+    let Ring { resolution: r } = Ring::new(40);
+    let tau = r.tau();
+    let multiplier = Multiplier::new(&r);
+    for b in bidegrees(40) {
+        let mut restrictions = Echelon::new(&r, b.s());
+        let classes = r.classes(b);
+        for class in &classes {
+            let image = r.restrict_to_cofiber(&class.cocycle);
+            // A summand is not divisible by $\tau$.
+            assert!(restrictions.insert(&image));
+            assert!(r.cofiber_boundary(&image).weight() > class.cocycle.weight());
+            assert!(r.cobound(&r.cofiber_boundary(&image)).is_some());
+        }
+
+        // Each torsion summand above has one nonzero element that $\tau$ kills.
+        let above = b + Bidegree::s_t(1, 0);
+        let num_killed = r
+            .classes(above)
+            .iter()
+            .filter(|class| class.torsion.is_some())
+            .count();
+        let mut boundaries: HashMap<i32, Echelon> = HashMap::new();
+        let mut rank = 0;
+        for x in r.cofiber_classes(b) {
+            let y = r.cofiber_boundary(&x);
+            assert!(multiplier.is_cocycle(&y));
+            assert!(r.cobound(&y.times_tau(1)).is_some());
+            assert_eq!(
+                multiplier.product(&tau, &multiplier.chain_map(&y, tau.degree())),
+                y.times_tau(1)
+            );
+            let known = boundaries
+                .entry(y.weight())
+                .or_insert_with(|| r.coboundaries(above, y.weight()));
+            rank += usize::from(known.insert(&y));
+        }
+        assert_eq!(rank, num_killed);
+        assert_eq!(rank + classes.len(), r.cofiber_classes(b).count());
+    }
+}
+
+/// The restriction $i$ is a map of rings and the boundary map $p$ one of modules:
+/// $p(x \cdot i(y)) = p(x) \cdot y$. So $i p$ is a derivation.
+#[test]
+fn maps_of_the_cofiber_are_linear() {
+    let Ring { resolution: r } = Ring::new(36);
+    let sphere = Multiplier::new(&r);
+    let cofiber = Multiplier::for_cofiber(&r);
+    let over_sphere = chain_maps(&sphere, &sphere_classes(&r, 17), 18);
+    let over_cofiber = chain_maps(&cofiber, &cofiber_classes(&r, 17), 18);
+
+    let mut num_nonzero = 0;
+    for fy in &over_sphere {
+        let restricted = r.restrict_to_cofiber(fy.class());
+        let restricted = cofiber.chain_map(&restricted, Bidegree::s_t(18, 18));
+        for x in &over_sphere {
+            let product = r.restrict_to_cofiber(&sphere.product(x.class(), fy));
+            let x = r.restrict_to_cofiber(x.class());
+            assert_eq!(cofiber.product(&x, &restricted), product);
+        }
+        for x in &over_cofiber {
+            let left = r.cofiber_boundary(&cofiber.product(x.class(), &restricted));
+            let right = sphere.product(&r.cofiber_boundary(x.class()), fy);
+            assert!(agree(&sphere, &left, &right));
+            num_nonzero += usize::from(r.cobound(&left).is_none());
+        }
+    }
+    assert!(num_nonzero > 20);
+
+    let derivation = |x: &Cochain| r.restrict_to_cofiber(&r.cofiber_boundary(x));
+    for fx in &over_cofiber {
+        for fy in &over_cofiber {
+            let (x, y) = (fx.class(), fy.class());
+            let mut sum = cofiber.product(&derivation(x), fy);
+            sum.add(&cofiber.product(&derivation(y), fx));
+            assert_eq!(derivation(&cofiber.product(x, fy)), sum);
+        }
+    }
+}
+
+/// Multiplication by a class that is alone in its bidegree has the same rank as by the standard
+/// algorithm over $A_C/\tau$, whose bases are others.
+#[test]
+fn cofiber_products_agree_with_the_standard_algorithm() {
+    let max = 36;
+    let Ring { resolution: r } = Ring::new(max);
+    let cofiber = Multiplier::for_cofiber(&r);
+    let standard = construct_standard::<false, _, _>("Ctau", None).unwrap();
+    standard.compute_through_bidegree(Bidegree::s_t(max, max));
+    let algebra = ExtAlgebra::new(Arc::new(standard));
+
+    let mut num_nonzero = 0;
+    for degree in bidegrees(18) {
+        let Some(x) = r.cofiber_classes(degree).next() else {
+            continue;
+        };
+        if algebra.dimension(degree) != 1 {
+            continue;
+        }
+        let other_x = algebra.generator(BidegreeGenerator::new(degree, 0));
+        algebra
+            .generator_product_map(BidegreeGenerator::new(degree, 0))
+            .extend(Bidegree::s_t(max, max));
+        for b in bidegrees(max - degree.t()) {
+            let mut products: HashMap<i32, Echelon> = HashMap::new();
+            let mut rank = 0;
+            for y in r.cofiber_classes(b) {
+                let product = cofiber.product(&x, &cofiber.chain_map(&y, degree));
+                rank += usize::from(
+                    products
+                        .entry(product.weight())
+                        .or_insert_with(|| Echelon::new(&r, (degree + b).s()))
+                        .insert(&product),
+                );
+            }
+            let mut matrix = algebra
+                .multiply_into(&other_x, b)
+                .expect("the resolution reaches the product");
+            assert_eq!(matrix.row_reduce(), rank, "{degree} times {b}");
+            num_nonzero += usize::from(rank > 0);
+        }
+    }
+    assert!(num_nonzero > 100);
 }
 
 /// Brackets from table 16 of Isaksen's [Stable stems](https://arxiv.org/abs/1407.8418).
@@ -182,17 +351,10 @@ fn undefined_massey_product() {
     assert!(ring.massey(&h1, &h0, &h0).is_none());
 }
 
-/// $\langle a, b, c \rangle = \langle c, b, a \rangle$ as cosets, though the two sides come from
-/// different maps.
-#[test]
-fn massey_products_are_symmetric() {
-    let ring = Ring::new(36);
-    let r = &ring.resolution;
-    let multiplier = Multiplier::new(r);
-    let maps: Vec<ChainMap> = (1..=12)
-        .flat_map(|t| (1..=t).flat_map(move |s| r.classes(Bidegree::s_t(s, t))))
-        .map(|class| multiplier.chain_map(&class.cocycle, Bidegree::s_t(24, 24)))
-        .collect();
+/// Assert that $\langle a, b, c \rangle = \langle c, b, a \rangle$ as cosets, though the two sides
+/// come from different maps.
+fn assert_symmetric(multiplier: &Multiplier, classes: &[Cochain]) {
+    let maps = chain_maps(multiplier, classes, 24);
     let (mut num_defined, mut num_ambiguous) = (0, 0);
     for (i, a) in maps.iter().enumerate() {
         for b in &maps {
@@ -203,13 +365,12 @@ fn massey_products_are_symmetric() {
                 let right = multiplier.massey_product(c.class(), b, a);
                 let right = right.expect("the products commute");
                 assert_eq!(left.indeterminacy.len(), right.indeterminacy.len());
-                let x = &left.representative;
-                let mut coset = r.coboundaries(x.degree(), x.weight());
+                let mut coset = multiplier.zero(&left.representative);
                 for y in &left.indeterminacy {
                     assert!(coset.insert(y));
                 }
                 assert!(right.indeterminacy.iter().all(|y| !coset.insert(y)));
-                let mut difference = x.clone();
+                let mut difference = left.representative;
                 difference.add(&right.representative);
                 assert!(!coset.insert(&difference));
                 num_defined += 1;
@@ -218,6 +379,67 @@ fn massey_products_are_symmetric() {
         }
     }
     assert!(num_defined > 100 && num_ambiguous > 0);
+}
+
+#[test]
+fn massey_products_are_symmetric() {
+    let Ring { resolution } = Ring::new(36);
+    assert_symmetric(
+        &Multiplier::new(&resolution),
+        &sphere_classes(&resolution, 12),
+    );
+}
+
+#[test]
+fn massey_products_of_the_cofiber_are_symmetric() {
+    let Ring { resolution } = Ring::new(36);
+    assert_symmetric(
+        &Multiplier::for_cofiber(&resolution),
+        &cofiber_classes(&resolution, 12),
+    );
+}
+
+/// $i \langle a, b, c \rangle \subseteq \langle i(a), i(b), i(c) \rangle$.
+#[test]
+fn massey_products_restrict_to_the_cofiber() {
+    let Ring { resolution: r } = Ring::new(36);
+    let sphere = Multiplier::new(&r);
+    let cofiber = Multiplier::for_cofiber(&r);
+    let maps = chain_maps(&sphere, &sphere_classes(&r, 12), 24);
+    let restricted: Vec<Cochain> = maps
+        .iter()
+        .map(|x| r.restrict_to_cofiber(x.class()))
+        .collect();
+    let restricted = chain_maps(&cofiber, &restricted, 24);
+    let mut num_nonzero = 0;
+    for (a, ia) in maps.iter().zip(&restricted) {
+        for (b, ib) in maps.iter().zip(&restricted) {
+            for (c, ic) in maps.iter().zip(&restricted) {
+                let Some(bracket) = sphere.massey_product(a.class(), b, c) else {
+                    continue;
+                };
+                let image = cofiber.massey_product(ia.class(), ib, ic);
+                let image = image.expect("the restriction is multiplicative");
+                let mut coset = cofiber.zero(&image.representative);
+                for y in &image.indeterminacy {
+                    coset.insert(y);
+                }
+                let mut difference = r.restrict_to_cofiber(&bracket.representative);
+                num_nonzero += usize::from(!difference.is_zero());
+                difference.add(&image.representative);
+                assert!(!coset.insert(&difference));
+            }
+        }
+    }
+    assert!(num_nonzero > 20);
+}
+
+#[test]
+#[should_panic(expected = "only cocycles have a chain map")]
+fn multiples_of_tau_are_no_classes_of_the_cofiber() {
+    let ring = Ring::new(4);
+    let x = ring.class(1, 1).times_tau(1);
+    Multiplier::for_cofiber(&ring.resolution).chain_map(&x, Bidegree::zero());
 }
 
 #[test]

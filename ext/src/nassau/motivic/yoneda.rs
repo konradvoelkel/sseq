@@ -1,4 +1,4 @@
-//! Products and Massey products in `Ext` over $A_C$, from chain maps of the resolution.
+//! Products and Massey products in `Ext` over $A_C$ and $A_C/\tau$, from chain maps.
 
 use std::{
     collections::HashMap,
@@ -11,7 +11,11 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use sseq::coordinates::Bidegree;
 
 use super::{
-    BasisElement, Resolution, cohomology::Cochain, numbered, products::Columns, store::Terms,
+    BasisElement, Resolution,
+    cohomology::{Class, Cochain, Echelon},
+    numbered,
+    products::Columns,
+    store::Terms,
 };
 
 /// A sum of basis elements of some $C_k$ in one degree, without repetitions.
@@ -51,17 +55,18 @@ impl Solver {
     }
 
     /// An element of the given weight whose differential is the cycle `x` of that weight.
-    fn solve(&self, mut x: Vec<u64>, weight: i32) -> Element {
+    ///
+    /// Modulo $\tau$ the images are homogeneous, so each basis element used has just this weight.
+    fn solve(&self, mut x: Vec<u64>, weight: i32, terms: Terms) -> Element {
         let (rest, used) = self.reduce(&mut x);
         assert_eq!(rest, None, "the resolution is exact");
         used.into_iter()
             .map(|i| {
                 // The pivots were found in order of weight, so those of at most this weight span
                 // every boundary of this weight.
-                assert!(
-                    self.weights[i as usize] <= weight,
-                    "a negative power of tau"
-                );
+                let power = weight - self.weights[i as usize];
+                assert!(power >= 0, "a negative power of tau");
+                assert!(terms == Terms::Lifted || power == 0, "a multiple of tau");
                 self.elements[i as usize]
             })
             .collect()
@@ -109,7 +114,7 @@ pub struct MasseyProduct {
     pub indeterminacy: Vec<Cochain>,
 }
 
-/// Computes products and Massey products on a resolution.
+/// Computes products and Massey products on a resolution, for the sphere or the cofiber of $\tau$.
 ///
 /// The product $x y$ is $x$ after the chain map of $y$, for which that map is needed only in
 /// filtrations and internal degrees up to those of $x$. So the equations to solve are in the
@@ -117,15 +122,49 @@ pub struct MasseyProduct {
 /// matrices of these equations are kept, for any number of threads to use.
 pub struct Multiplier<'a> {
     resolution: &'a Resolution,
+    /// Whether this computes over $A_C$ or over $A_C/\tau$.
+    terms: Terms,
     /// By filtration and internal degree.
     solvers: Mutex<HashMap<(usize, i32), Arc<Solver>>>,
 }
 
 impl<'a> Multiplier<'a> {
+    /// For `Ext` over $A_C$, the $E_2$ page for the sphere.
     pub fn new(resolution: &'a Resolution) -> Self {
+        Self::with_terms(resolution, Terms::Lifted)
+    }
+
+    /// For `Ext` over $A_C/\tau$, the $E_2$ page for the cofiber of $\tau$.
+    ///
+    /// Its classes are the cochains with [`Resolution::is_mod_tau`].
+    pub fn for_cofiber(resolution: &'a Resolution) -> Self {
+        Self::with_terms(resolution, Terms::ModTau)
+    }
+
+    fn with_terms(resolution: &'a Resolution, terms: Terms) -> Self {
         Self {
             resolution,
+            terms,
             solvers: Mutex::default(),
+        }
+    }
+
+    /// Whether `x` is a cocycle of the complex this computes with.
+    pub fn is_cocycle(&self, x: &Cochain) -> bool {
+        match self.terms {
+            Terms::ModTau => self.resolution.is_mod_tau(x),
+            Terms::Lifted => self.resolution.coboundary(x).is_zero(),
+        }
+    }
+
+    /// A cochain whose coboundary is `x`, or `None` if `x` is not zero in `Ext`.
+    pub fn cobound(&self, x: &Cochain) -> Option<Cochain> {
+        match self.terms {
+            Terms::ModTau => x.is_zero().then(|| Cochain {
+                degree: x.degree - Bidegree::s_t(1, 0),
+                ..x.clone()
+            }),
+            Terms::Lifted => self.resolution.cobound(x),
         }
     }
 
@@ -141,11 +180,10 @@ impl<'a> Multiplier<'a> {
         Arc::clone(solvers.entry((k, t)).or_insert(solver))
     }
 
-    /// Bring the matrix of the differential from $C_k$ in internal degree `t` to echelon form.
-    fn build_solver(&self, k: usize, t: i32) -> Solver {
+    /// The basis of $C_k$ in internal degree `t`, with the weights.
+    fn basis(&self, k: usize, t: i32) -> Vec<(i32, BasisElement)> {
         let r = self.resolution;
-        let mut basis: Vec<(i32, BasisElement)> = r
-            .generators_through(k, t)
+        r.generators_through(k, t)
             .flat_map(|(generator, g)| {
                 let degree = t - g.degree;
                 (0..r.operations.dimension(degree) as u32).map(move |index| {
@@ -157,7 +195,13 @@ impl<'a> Multiplier<'a> {
                     (g.weight + r.operations.weight(degree, index), element)
                 })
             })
-            .collect();
+            .collect()
+    }
+
+    /// Bring the matrix of the differential from $C_k$ in internal degree `t` to echelon form.
+    fn build_solver(&self, k: usize, t: i32) -> Solver {
+        let r = self.resolution;
+        let mut basis = self.basis(k, t);
         basis.sort_by_key(|&(weight, _)| weight);
         let (weights, elements): (Vec<i32>, Vec<BasisElement>) = basis.into_iter().unzip();
 
@@ -167,8 +211,12 @@ impl<'a> Multiplier<'a> {
             map: None,
             len,
         };
+        let target = match self.terms {
+            Terms::ModTau => self.basis(k - 1, t),
+            Terms::Lifted => vec![],
+        };
         let rows = numbered(elements.clone());
-        let matrix = r.differential_matrix(k, &rows, rows.len(), &columns, Terms::Lifted);
+        let matrix = r.differential_matrix(k, &rows, rows.len(), &columns, self.terms);
         let mut solver = Solver {
             elements,
             weights,
@@ -176,6 +224,15 @@ impl<'a> Multiplier<'a> {
         };
         for i in 0..rows.len() {
             let mut image = matrix.row(i).to_vec();
+            if self.terms == Terms::ModTau {
+                // The products are those over $A_C$, whose multiples of $\tau$ have less weight.
+                let weight = solver.weights[i];
+                for (column, (target_weight, _)) in target.iter().enumerate() {
+                    if *target_weight != weight {
+                        image[column / 64] &= !(1 << (column % 64));
+                    }
+                }
+            }
             if let (Some(column), mut sources) = solver.reduce(&mut image) {
                 sources.insert(i as u32);
                 let sources = sources.into_iter().collect();
@@ -188,7 +245,8 @@ impl<'a> Multiplier<'a> {
     /// Add the image of `x` under a map with these values to `out`, a vector over the basis of the
     /// target.
     fn apply(&self, values: &Values, x: &[BasisElement], offsets: &[usize], out: &mut [u64]) {
-        let algebra = &self.resolution.operations.algebra;
+        let operations = &self.resolution.operations;
+        let algebra = &operations.algebra;
         for a in x {
             for b in values.get(&a.generator).into_iter().flatten() {
                 let degree = a.degree + b.degree;
@@ -201,7 +259,13 @@ impl<'a> Multiplier<'a> {
                     b.degree,
                     b.index as usize,
                 );
+                let weight =
+                    operations.weight(a.degree, a.index) + operations.weight(b.degree, b.index);
                 for (i, _) in product.iter_nonzero() {
+                    let has_tau = operations.weight(degree, i as u32) != weight;
+                    if has_tau && self.terms == Terms::ModTau {
+                        continue;
+                    }
                     let column = offsets[b.generator as usize] + i;
                     out[column / 64] ^= 1 << (column % 64);
                 }
@@ -219,7 +283,7 @@ impl<'a> Multiplier<'a> {
             .filter(|block| values.contains_key(&block.target))
             .flat_map(|block| {
                 let degree = g.degree - r.degree(s - 1, block.target);
-                let terms = r.store.terms(block, Terms::Lifted);
+                let terms = r.store.terms(block, self.terms);
                 terms.iter().map(move |&index| BasisElement {
                     generator: block.target,
                     degree,
@@ -265,7 +329,7 @@ impl<'a> Multiplier<'a> {
                     add_error(k, i, &offsets, &mut x);
                     if x.iter().any(|&word| word != 0) {
                         let weight = g.weight - start.weight;
-                        values.insert(i, self.solver(k, t).solve(x, weight));
+                        values.insert(i, self.solver(k, t).solve(x, weight, self.terms));
                     }
                 }
             }
@@ -281,10 +345,7 @@ impl<'a> Multiplier<'a> {
     ///
     /// If `class` is not a cocycle.
     pub fn chain_map(&self, class: &Cochain, bound: Bidegree) -> ChainMap {
-        assert!(
-            self.resolution.coboundary(class).is_zero(),
-            "only cocycles have a chain map"
-        );
+        assert!(self.is_cocycle(class), "only cocycles have a chain map");
         ChainMap {
             class: class.clone(),
             bound,
@@ -319,13 +380,14 @@ impl<'a> Multiplier<'a> {
 
     /// A cocycle for the product of the cocycle `x` with the class of a chain map.
     ///
-    /// It can be a coboundary, which [`Resolution::cobound`] tells.
+    /// It can be a coboundary, which [`Self::cobound`] tells.
     ///
     /// # Panics
     ///
     /// If the chain map does not reach the degree of `x`, or the resolution that of the product.
     pub fn product(&self, x: &Cochain, y: &ChainMap) -> Cochain {
         assert!(y.reaches(x.degree), "the chain map ends too early");
+        debug_assert!(self.is_cocycle(x), "only cocycles have products");
         self.compose(x, &y.map, &y.class)
     }
 
@@ -344,9 +406,8 @@ impl<'a> Multiplier<'a> {
             c.reaches(a.degree + b.class.degree),
             "the chain map ends too early"
         );
-        let r = self.resolution;
-        let u = r.cobound(&self.product(a, b))?;
-        let v = r.cobound(&self.product(&b.class, c))?;
+        let u = self.cobound(&self.product(a, b))?;
+        let v = self.cobound(&self.product(&b.class, c))?;
         let homotopy = self.extend(&v, a.degree, |k, i, offsets, out| {
             let middle = b.class.degree.s() as usize + k - 1;
             if let Some(x) = c.map[middle].get(&i) {
@@ -355,14 +416,15 @@ impl<'a> Multiplier<'a> {
         });
         let mut representative = self.compose(a, &homotopy, &v);
         representative.add(&self.compose(&u, &c.map, &c.class));
-        assert!(r.coboundary(&representative).is_zero());
+        assert!(self.is_cocycle(&representative));
 
         let left = self.elements(v.degree, v.weight);
-        let left = left.map(|y| self.product(a, &self.chain_map(&y, a.degree)));
-        let right = self
-            .elements(u.degree, u.weight)
-            .map(|x| self.product(&x, c));
-        let mut known = r.coboundaries(representative.degree, representative.weight);
+        let left = left
+            .iter()
+            .map(|y| self.product(a, &self.chain_map(y, a.degree)));
+        let right = self.elements(u.degree, u.weight);
+        let right = right.iter().map(|x| self.product(x, c));
+        let mut known = self.zero(&representative);
         let indeterminacy = left.chain(right).filter(|x| known.insert(x)).collect();
         Some(MasseyProduct {
             representative,
@@ -370,14 +432,31 @@ impl<'a> Multiplier<'a> {
         })
     }
 
+    /// The cochains of the degree and weight of `x` that are zero in `Ext`.
+    fn zero(&self, x: &Cochain) -> Echelon<'a> {
+        match self.terms {
+            Terms::ModTau => Echelon::new(self.resolution, x.degree.s()),
+            Terms::Lifted => self.resolution.coboundaries(x.degree, x.weight),
+        }
+    }
+
     /// Cocycles that span `Ext` in one degree and weight over $\mathbb{F}_2$.
-    fn elements(&self, degree: Bidegree, weight: i32) -> impl Iterator<Item = Cochain> {
-        let classes = self.resolution.classes(degree).into_iter();
-        classes.filter_map(move |class| {
-            let power = u32::try_from(class.cocycle.weight - weight).ok()?;
-            let is_zero = class.torsion.is_some_and(|torsion| torsion <= power);
-            (!is_zero).then(|| class.cocycle.times_tau(power))
-        })
+    fn elements(&self, degree: Bidegree, weight: i32) -> Vec<Cochain> {
+        let r = self.resolution;
+        match self.terms {
+            Terms::ModTau => r
+                .cofiber_classes(degree)
+                .filter(|class| class.weight == weight)
+                .collect(),
+            Terms::Lifted => {
+                let multiple = |class: Class| {
+                    let power = u32::try_from(class.cocycle.weight - weight).ok()?;
+                    let is_zero = class.torsion.is_some_and(|torsion| torsion <= power);
+                    (!is_zero).then(|| class.cocycle.times_tau(power))
+                };
+                r.classes(degree).into_iter().filter_map(multiple).collect()
+            }
+        }
     }
 }
 

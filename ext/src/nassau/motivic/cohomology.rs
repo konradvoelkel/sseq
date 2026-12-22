@@ -1,4 +1,4 @@
-//! Cochains with values in $\mathbb{F}_2[\tau]$ and their cohomology, which is `Ext` over $A_C$.
+//! Cochains with values in $\mathbb{F}_2[\tau]$, and `Ext` for the sphere and the cofiber of $\tau$.
 
 use std::{cmp::Reverse, ops::Range};
 
@@ -11,6 +11,9 @@ use super::Resolution;
 /// $\tau^{w(g) - w} g^*$ over some generators $g$ of one bidegree, where $w$ is its weight.
 ///
 /// Weights are those of motivic homotopy, so multiplication by $\tau$ lowers them by one.
+///
+/// Those with $w(g) = w$ for every $g$ are also the elements of `Ext` over $A_C/\tau$, the $E_2$
+/// page for the cofiber of $\tau$, since the resolution is minimal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cochain {
     pub(super) degree: Bidegree,
@@ -87,7 +90,16 @@ pub(super) struct Echelon<'a> {
     rows: FxHashMap<u32, (Vec<u32>, Vec<u32>)>,
 }
 
-impl Echelon<'_> {
+impl<'a> Echelon<'a> {
+    /// The zero subspace of the cochains of filtration `s`.
+    pub(super) fn new(resolution: &'a Resolution, s: i32) -> Self {
+        Self {
+            resolution,
+            s: usize::try_from(s).unwrap_or(0),
+            rows: FxHashMap::default(),
+        }
+    }
+
     /// The leading generator of a cochain that is not zero.
     fn leading(&self, positions: &[u32]) -> Option<u32> {
         let weight = |i: u32| self.resolution.generators[self.s][i as usize].weight;
@@ -215,11 +227,7 @@ impl Resolution {
     /// generator, a different one for each, and others of at least its weight.
     fn eliminate(&self, degree: Bidegree, min_weight: i32) -> (Echelon<'_>, Vec<Cochain>) {
         let target = degree + Bidegree::s_t(1, 0);
-        let mut images = Echelon {
-            resolution: self,
-            s: usize::try_from(target.s()).unwrap_or(0),
-            rows: FxHashMap::default(),
-        };
+        let mut images = Echelon::new(self, target.s());
         let mut cocycles = vec![];
         let weight = |i: u32| self.generators[degree.s() as usize][i as usize].weight;
         let mut generators: Vec<u32> = self
@@ -246,6 +254,40 @@ impl Resolution {
         self.eliminate(degree - Bidegree::s_t(1, 0), weight).0
     }
 
+    /// Whether no generator of `x` has a power of $\tau$ on it, so that it is a class of the cofiber
+    /// of $\tau$.
+    pub fn is_mod_tau(&self, x: &Cochain) -> bool {
+        self.support(x).all(|(_, power)| power == 0)
+    }
+
+    /// The image of a cocycle in `Ext` for the cofiber of $\tau$.
+    ///
+    /// Its kernel is the image of [`Cochain::times_tau`].
+    pub fn restrict_to_cofiber(&self, x: &Cochain) -> Cochain {
+        let generators = &self.generators[x.degree.s() as usize];
+        let mut out = x.clone();
+        out.positions
+            .retain(|&i| generators[i as usize].weight == x.weight);
+        out
+    }
+
+    /// The image of a class of the cofiber of $\tau$ under the boundary map to `Ext` for the
+    /// sphere, of filtration one higher, stem one lower and weight one higher.
+    ///
+    /// It is $\delta(x) / \tau$. Its kernel is the image of [`Self::restrict_to_cofiber`], and its
+    /// image is what $\tau$ kills.
+    ///
+    /// # Panics
+    ///
+    /// If `x` is not a class of the cofiber.
+    pub fn cofiber_boundary(&self, x: &Cochain) -> Cochain {
+        assert!(self.is_mod_tau(x), "not a class of the cofiber of tau");
+        let mut out = self.coboundary(x);
+        // The resolution is minimal, so its differential is zero modulo $\tau$ on generators.
+        out.weight += 1;
+        out
+    }
+
     /// A cochain whose coboundary is `x`, or `None` if `x` is not zero in `Ext`.
     pub fn cobound(&self, x: &Cochain) -> Option<Cochain> {
         let (mut rest, mut positions) = (x.positions.clone(), vec![]);
@@ -255,6 +297,15 @@ impl Resolution {
             degree: x.degree - Bidegree::s_t(1, 0),
             weight: x.weight,
             positions,
+        })
+    }
+
+    /// A basis of `Ext` for the cofiber of $\tau$ in a bidegree: its generators.
+    pub fn cofiber_classes(&self, degree: Bidegree) -> impl Iterator<Item = Cochain> {
+        self.positions(degree).map(move |i| Cochain {
+            degree,
+            weight: self.generators[degree.s() as usize][i as usize].weight,
+            positions: vec![i],
         })
     }
 
