@@ -177,13 +177,39 @@ impl<'a> Tables<'a> {
                 .resolution
                 .express(x, self.classes(x.degree))
                 .into_iter()
-                .map(|(index, power)| match power {
-                    0 => index.to_string(),
-                    _ => format!("tau^{power}*{index}"),
-                })
+                .map(|(index, power)| term(index, power))
                 .join("+"),
         };
         if sum.is_empty() { "-".to_owned() } else { sum }
+    }
+
+    /// What a class of the sphere is determined modulo: a basis for the elements of its degree and
+    /// weight that are multiples of other classes and that the same power of $\tau$ kills.
+    ///
+    /// Adding any of them to the class gives another generator of a cyclic summand, in a
+    /// decomposition with the same weights and torsion.
+    fn ambiguity(&self, (b, index): Place) -> String {
+        let classes = self.classes(b);
+        let Class { cocycle, torsion } = &classes[index];
+        let multiple = |(i, other): (usize, &Class)| {
+            let power = u32::try_from(other.cocycle.weight - cocycle.weight).ok()?;
+            if i == index || other.torsion.is_some_and(|other| other <= power) {
+                return None;
+            }
+            // The power of $\tau$ that kills the multiple must not be larger than that for the class.
+            let is_killed = match (torsion, other.torsion) {
+                (None, _) => true,
+                (Some(_), None) => false,
+                (Some(torsion), Some(other)) => other - power <= *torsion,
+            };
+            is_killed.then(|| term(i, power))
+        };
+        let multiples = classes.iter().enumerate().filter_map(multiple).join(" ");
+        if multiples.is_empty() {
+            "-".to_owned()
+        } else {
+            multiples
+        }
     }
 
     /// The classes of a ring in the order of the tables, by stem, filtration and index.
@@ -210,13 +236,14 @@ impl<'a> Tables<'a> {
 
     /// Write the classes of the sphere, and return the number of rows.
     pub fn write_sphere(&self, out: &mut impl Write) -> std::io::Result<usize> {
-        writeln!(out, "stem,filtration,weight,index,tau_torsion,name")?;
+        writeln!(out, "stem,filtration,weight,index,tau_torsion,name,modulo")?;
         let all = self.all(Ring::Sphere);
         for (place, x) in &all {
             let torsion = self.classes(place.0)[place.1].torsion;
             let torsion = torsion.map_or("free".to_owned(), |n| n.to_string());
             let name = self.names.get(place).map_or("", String::as_str);
-            writeln!(out, "{},{torsion},{name}", key(place, x))?;
+            let modulo = self.ambiguity(*place);
+            writeln!(out, "{},{torsion},{name},{modulo}", key(place, x))?;
         }
         Ok(all.len())
     }
@@ -309,6 +336,14 @@ fn bidegrees(max_t: i32) -> impl Iterator<Item = Bidegree> + Clone {
     (0..=max_t).flat_map(|t| (0..=t).map(move |s| Bidegree::s_t(s, t)))
 }
 
+/// A multiple of a class of the sphere by a power of $\tau$.
+fn term(index: usize, power: u32) -> String {
+    match power {
+        0 => index.to_string(),
+        _ => format!("tau^{power}*{index}"),
+    }
+}
+
 /// The first columns of the row of a class.
 fn key(&(b, index): &Place, x: &Cochain) -> String {
     format!("{},{},{},{index}", b.n(), b.s(), x.weight)
@@ -392,9 +427,12 @@ mod tests {
         );
 
         let sphere = lines(|out| tables.write_sphere(out));
-        assert_eq!(sphere[0], "stem,filtration,weight,index,tau_torsion,name");
-        assert!(sphere.contains(&"4,4,4,0,1,".to_owned()));
-        assert!(sphere.contains(&"8,3,5,0,free,c0".to_owned()));
+        assert_eq!(
+            sphere[0],
+            "stem,filtration,weight,index,tau_torsion,name,modulo"
+        );
+        assert!(sphere.contains(&"4,4,4,0,1,,-".to_owned()));
+        assert!(sphere.contains(&"8,3,5,0,free,c0,-".to_owned()));
         let cofiber = lines(|out| tables.write_cofiber(out));
         assert!(cofiber.contains(&"5,3,3,0".to_owned()));
         let i = lines(|out| tables.write_map(Ring::Sphere, out));

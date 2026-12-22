@@ -111,7 +111,7 @@ fn main() -> anyhow::Result<()> {
 
     // Written last, so that a directory with a manifest is complete.
     let manifest = serde_json::json!({
-        "format": 1,
+        "format": 2,
         "program": "cmot_tables",
         "commit": std::env::var("CMOT_COMMIT").ok(),
         "max_degree": max_degree,

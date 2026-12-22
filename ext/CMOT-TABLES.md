@@ -2,7 +2,7 @@
 
 The example `cmot_tables` writes `Ext` over the C-motivic Steenrod algebra at the prime 2 as CSV files with a header, for other
 programs to read: the $E_2$ pages of the Adams spectral sequences of the sphere (S) and of the cofiber of $\tau$ (C), the maps
-between them, and products. The files may be compressed with gzip afterwards. This describes format 1.
+between them, and products. The files may be compressed with gzip afterwards. This describes format 2.
 
 ## Classes
 
@@ -13,6 +13,10 @@ weights, so it determines the weight. The internal degree is stem + filtration. 
 - In C the classes are a basis over $\mathbb{F}_2$. The index is that of the generator in the output of `cmot`.
 
 The indices in S and in C are unrelated. The map i relates the classes.
+
+A class of S is a choice. Another generator of a summand is just as good if it differs by an element of the same degree and weight
+that is a multiple of other classes and that the same power of $\tau$ kills. The column `modulo` lists a basis of these elements,
+separated by spaces, or `-` if there is none. A name belongs to one of these generators, not necessarily to the one in the table.
 
 ## Sums
 
@@ -26,7 +30,7 @@ No sum is an empty field.
 ## Files
 
 - `sphere.csv`: the classes of S. `tau_torsion` is the least power of $\tau$ that kills the class, or `free`. `name` is empty if no
-  name was given to the program.
+  name was given to the program. `modulo` says what the class is determined modulo.
 - `cofiber.csv`: the classes of C.
 - `map-i.csv`: `image` is the image of a class of S in C, in the same stem, filtration and weight.
 - `map-p.csv`: `image` is the image of a class of C under the boundary map to S, in the stem one lower, the filtration one higher
