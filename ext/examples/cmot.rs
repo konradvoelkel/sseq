@@ -19,7 +19,9 @@
 //! The program asserts that the ranks are exact in the zero signature and that `d^2 = 0` over `F_2[tau]`.
 //!
 //! Output: a line `s t n` for `n` generators in filtration `s` and internal degree `t`, and a line `D s t k j p` for each term `tau^p g_j` in the
-//! differential of the `k`-th generator of `(s, t)`, `g_j` the `j`-th of `(s - 1, t)`. The Smith normal form of these gives Ext over `F_2[tau]`:
+//! differential of the `k`-th generator of `(s, t)`, `g_j` the `j`-th of `(s - 1, t)`. Further, `G s t k w` gives the weight of a generator, and
+//! `H i s t k j p` says that this differential contains `tau^p Sq^{2^i} g_j`, now with `g_j` the `j`-th generator of `(s - 1, t - 2^i)`: these
+//! terms give the products by `h_i` (the connecting map of the extension of trivial modules that `Sq^{2^i}` defines). The Smith normal form of these gives Ext over `F_2[tau]`:
 //! see `cmot_table.py`.
 use algebra::{
     Algebra, MilnorAlgebra,
@@ -1019,26 +1021,44 @@ fn main() -> anyhow::Result<()> {
             );
         }
     }
+    let first: Vec<HashMap<i32, usize>> = res
+        .c
+        .iter()
+        .map(|c| {
+            let mut m = HashMap::new();
+            for (i, g) in c.iter().enumerate() {
+                m.entry(g.deg).or_insert(i);
+            }
+            m
+        })
+        .collect();
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     for (s, c) in res.c.iter().enumerate() {
         let mut n: BTreeMap<i32, usize> = BTreeMap::new();
-        let mut first: HashMap<i32, usize> = HashMap::new();
         for (i, g) in c.iter().enumerate() {
-            first.entry(g.deg).or_insert(i);
-            let k = i - first[&g.deg];
+            let k = i - first[s][&g.deg];
             *n.entry(g.deg).or_default() += 1;
+            writeln!(out, "G {s} {} {k} {}", g.deg, g.w)?;
             for b in &g.d {
                 let y = &res.c[s - 1][b.tg as usize];
-                if y.deg == g.deg {
-                    let j =
-                        b.tg as usize - res.c[s - 1].iter().position(|z| z.deg == g.deg).unwrap();
-                    println!("D {s} {} {k} {j} {}", g.deg, g.w - y.w);
+                let (d, j) = (g.deg - y.deg, b.tg as usize - first[s - 1][&y.deg]);
+                if d == 0 {
+                    writeln!(out, "D {s} {} {k} {j} {}", g.deg, g.w - y.w)?;
+                } else if d & (d - 1) == 0 {
+                    // Sq(2^i) is the first basis element of its degree.
+                    let terms = res.st.terms(b, true);
+                    if (b.top > 0 && terms[0] == 0) || (b.low > 0 && terms[b.top as usize] == 0) {
+                        let p = g.w - y.w - if d == 1 { 0 } else { d / 2 };
+                        writeln!(out, "H {} {s} {} {k} {j} {p}", d.trailing_zeros(), g.deg)?;
+                    }
                 }
             }
         }
         for (t, n) in n {
-            println!("{s} {t} {n}");
+            writeln!(out, "{s} {t} {n}")?;
         }
     }
+    out.flush()?;
     eprintln!(
         "{}",
         std::fs::read_to_string("/proc/self/status")?
