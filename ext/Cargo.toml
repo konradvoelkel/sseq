@@ -49,6 +49,7 @@ zarrs = { version = "0.23", default-features = false, features = ["sharding", "c
 
 [target.'cfg(unix)'.dependencies]
 ctrlc = { version = "3", features = ["termination"] }
+memmap2 = "0.9.12"
 
 [dev-dependencies]
 expect-test = "1.5.1"

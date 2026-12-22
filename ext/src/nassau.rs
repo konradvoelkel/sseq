@@ -23,6 +23,9 @@ use sseq::coordinates::{Bidegree, BidegreeGenerator};
 
 #[cfg(feature = "gpu")]
 mod batch;
+// The save file is mapped into a large part of the address space and read in place.
+#[cfg(all(unix, target_endian = "little", target_pointer_width = "64"))]
+pub mod motivic;
 
 use crate::{
     chain_complex::{AugmentedChainComplex, ChainComplex, FiniteChainComplex, FreeChainComplex},
