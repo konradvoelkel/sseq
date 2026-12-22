@@ -72,7 +72,7 @@ In particular, we highlight the following notable functionality:
 * Massey products (see the `massey` example)
 * Unstable Adams E2 term for spheres (see the `unstable_chart` example)
 * The C-motivic Adams E2 term for the sphere, on a GPU if there is one (see the
-  `cmot` example)
+  `cmot` example), and products and Massey products in it (see `cmot_products`)
 
 
 ## Library documentation

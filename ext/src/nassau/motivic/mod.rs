@@ -10,19 +10,23 @@ use rustc_hash::FxHashMap;
 use sseq::coordinates::{Bidegree, BidegreeGenerator};
 
 mod bit_matrix;
+mod cohomology;
 mod lift;
 mod operations;
 mod products;
 mod progress;
 mod store;
 mod subalgebra;
+mod yoneda;
 
 use bit_matrix::BitMatrix;
+pub use cohomology::{Class, Cochain};
 use operations::Operations;
 use products::Columns;
 use progress::Progress;
 use store::{Generator, NewBlock, Store, Terms};
 use subalgebra::Subalgebra;
+pub use yoneda::{ChainMap, MasseyProduct, Multiplier};
 
 /// The columns of a matrix split by weight start at multiples of this, the bits of a word, so
 /// that blocks can be cut from it without shifting.
