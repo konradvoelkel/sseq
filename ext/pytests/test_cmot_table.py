@@ -49,3 +49,14 @@ def test_classical_ranks(rows):
         for s in range(1, 7)
     }
     assert free == {1: 0, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1}
+
+
+def test_empty_input():
+    """Input without generators is refused with a reason."""
+    result = subprocess.run(
+        [sys.executable, EXAMPLES / "cmot_table.py", "/dev/null"],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "no generators" in result.stderr
