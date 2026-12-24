@@ -202,24 +202,29 @@ impl Resolution {
             blocks.insert(g, shared);
         }
 
-        let list: Vec<Vec<u32>> = needed
-            .chunks(GENERATORS_PER_TASK)
-            .collect::<Vec<_>>()
-            .into_maybe_par_iter()
-            .map(|chunk| {
-                let mut list = vec![];
-                for &g in chunk {
-                    let generator = &self.generators[s][g as usize];
-                    for block in &generator.differential {
-                        let degree = generator.degree - self.degree(s - 1, block.target);
-                        let start = self.operations.starts[degree as usize];
-                        let terms = self.store.terms(block, terms);
-                        list.extend(terms.iter().map(|&term| start + u32::from(term)));
+        // One list from the start: these are among the largest allocations of a batch.
+        let mut list = vec![0; end as usize];
+        let mut rest = &mut list[..];
+        let mut tasks = vec![];
+        for chunk in needed.chunks(GENERATORS_PER_TASK) {
+            let len = chunk.iter().flat_map(|g| &blocks[g]).map(|b| b.terms.len());
+            let (part, after) = rest.split_at_mut(len.sum());
+            tasks.push((chunk, part));
+            rest = after;
+        }
+        tasks.into_maybe_par_iter().for_each(|(chunk, part)| {
+            let mut out = part.iter_mut();
+            for &g in chunk {
+                let generator = &self.generators[s][g as usize];
+                for block in &generator.differential {
+                    let degree = generator.degree - self.degree(s - 1, block.target);
+                    let start = self.operations.starts[degree as usize];
+                    for (&term, x) in self.store.terms(block, terms).iter().zip(&mut out) {
+                        *x = start + u32::from(term);
                     }
                 }
-                list
-            })
-            .collect();
+            }
+        });
 
         let elements = rows_by_element(rows, first_row);
         let products: Vec<SharedProducts> = elements
@@ -243,7 +248,7 @@ impl Resolution {
                 products
             })
             .collect();
-        (list.concat(), SharedProducts::concat(&products))
+        (list, SharedProducts::concat(products))
     }
 }
 
