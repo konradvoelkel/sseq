@@ -26,7 +26,7 @@ use operations::Operations;
 use products::Columns;
 use progress::Progress;
 use store::{Generator, NewBlock, Store, Terms};
-use subalgebra::Subalgebra;
+use subalgebra::{Signatures, Subalgebra};
 pub use tables::{Ring, Tables};
 pub use yoneda::{ChainMap, MasseyProduct, Multiplier};
 
@@ -154,7 +154,7 @@ impl Resolution {
         }
         let operations = Operations::new(max_degree);
         Ok(Self {
-            subalgebras: Subalgebra::all(&operations),
+            subalgebras: Subalgebra::all(max_degree),
             operations,
             generators,
             store,
@@ -284,7 +284,7 @@ impl Resolution {
                 previous = Some(differential);
                 new
             };
-            self.lift(s, t, &self.subalgebras[position], &mut new);
+            self.lift(s, t, self.signatures(position), &mut new);
             for generator in new {
                 let generator = self.store_generator(s, t, generator)?;
                 self.generators[s].push(generator);
@@ -446,14 +446,15 @@ impl Resolution {
         subalgebra: usize,
         mut f: impl FnMut(i32, BasisElement),
     ) {
+        let signatures = self.signatures(subalgebra);
         for (i, generator) in self.generators_through(s, t) {
             let degree = t - generator.degree;
-            for (weight, list) in self.subalgebras[subalgebra].zero_signature(degree) {
+            for (weight, list) in signatures.zero_signature(degree) {
                 for &index in list {
                     let element = BasisElement {
                         generator: i,
                         degree,
-                        index,
+                        index: index.into(),
                     };
                     f(weight + generator.weight, element);
                 }
@@ -466,19 +467,24 @@ impl Resolution {
         &self,
         s: usize,
         t: i32,
-        subalgebra: &Subalgebra,
+        signatures: &Signatures,
         weight: i32,
         signature: u64,
     ) -> impl Iterator<Item = BasisElement> {
         self.generators_through(s, t).flat_map(move |(i, g)| {
             let degree = t - g.degree;
-            let list = subalgebra.with_signature(degree, weight - g.weight, signature);
+            let list = signatures.operations(degree, weight - g.weight, signature);
             list.iter().map(move |&index| BasisElement {
                 generator: i,
                 degree,
-                index,
+                index: index.into(),
             })
         })
+    }
+
+    /// The operations by the signatures of the subalgebra at the given position.
+    fn signatures(&self, subalgebra: usize) -> &Signatures {
+        self.subalgebras[subalgebra].signatures(&self.operations)
     }
 
     /// The generators of $C_s$ of degree at most `t`, with their positions.

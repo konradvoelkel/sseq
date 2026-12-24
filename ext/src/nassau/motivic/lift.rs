@@ -7,7 +7,7 @@ use maybe_rayon::prelude::*;
 
 use super::{
     BLOCK_ALIGNMENT, BasisElement, NewGenerator, Resolution, bit_matrix::BitMatrix, numbered,
-    products::Columns, store::Terms, subalgebra::Subalgebra,
+    products::Columns, store::Terms, subalgebra::Signatures,
 };
 
 /// The entries the matrices of a [`Group`] may have together.
@@ -42,7 +42,13 @@ impl Resolution {
     /// power of $\tau$ matter, so this is Algorithm 3 of Nassau's paper over $A_C/\tau$: the
     /// signatures are cleared in order, and a correction in one changes only later ones and lower
     /// weights.
-    pub(super) fn lift(&self, s: usize, t: i32, subalgebra: &Subalgebra, new: &mut [NewGenerator]) {
+    pub(super) fn lift(
+        &self,
+        s: usize,
+        t: i32,
+        by_signature: &Signatures,
+        new: &mut [NewGenerator],
+    ) {
         let Some(max_weight) = new.iter().map(|g| g.weight).max() else {
             return;
         };
@@ -59,7 +65,7 @@ impl Resolution {
         let mut error = self.lifted_sums(s - 1, &given, &all);
 
         for weight in (0..=max_weight).rev() {
-            let signatures = self.signature_columns(s - 2, t, subalgebra, weight, &offsets);
+            let signatures = self.signature_columns(s - 2, t, by_signature, weight, &offsets);
             let mut next = 0;
             while next < signatures.len() {
                 let (signature, columns) = &signatures[next];
@@ -72,7 +78,7 @@ impl Resolution {
                     weight < max_weight || *signature != 0,
                     "a new generator does not map to a cycle over A_C/tau at ({s}, {t})"
                 );
-                let group = self.group(s - 1, t, subalgebra, weight, &signatures[next..]);
+                let group = self.group(s - 1, t, by_signature, weight, &signatures[next..]);
                 let signatures = &signatures[next..next + group.blocks.len()];
                 let corrections = self.corrections(s - 1, &group, signatures, &offsets, &error);
                 error.add(&self.lifted_sums(s - 1, &corrections, &all));
@@ -100,17 +106,17 @@ impl Resolution {
         &self,
         s: usize,
         t: i32,
-        subalgebra: &Subalgebra,
+        by_signature: &Signatures,
         weight: i32,
         offsets: &[usize],
     ) -> Vec<SignatureColumns> {
-        let mut signatures: Vec<SignatureColumns> = subalgebra
-            .signatures
+        let mut signatures: Vec<SignatureColumns> = by_signature
+            .all
             .clone()
             .into_maybe_par_iter()
             .map(|signature| {
                 let columns = self
-                    .with_signature(s, t, subalgebra, weight, signature)
+                    .with_signature(s, t, by_signature, weight, signature)
                     .map(|element| offsets[element.generator as usize] + element.index as usize)
                     .collect();
                 (signature, columns)
@@ -126,7 +132,7 @@ impl Resolution {
         &self,
         s: usize,
         t: i32,
-        subalgebra: &Subalgebra,
+        by_signature: &Signatures,
         weight: i32,
         signatures: &[SignatureColumns],
     ) -> Group {
@@ -137,7 +143,7 @@ impl Resolution {
         };
         for (signature, columns) in signatures {
             let first = group.elements.len();
-            let elements = self.with_signature(s, t, subalgebra, weight, *signature);
+            let elements = self.with_signature(s, t, by_signature, weight, *signature);
             group.elements.extend(elements);
             let width = group.width + columns.len().next_multiple_of(BLOCK_ALIGNMENT);
             if !group.blocks.is_empty() && group.elements.len() * width > GROUP_ENTRIES {
