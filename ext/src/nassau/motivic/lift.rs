@@ -6,12 +6,9 @@ use algebra::milnor_algebra::batch::COL_MAP_DROP;
 use maybe_rayon::prelude::*;
 
 use super::{
-    BLOCK_ALIGNMENT, BasisElement, NewGenerator, Resolution, bit_matrix::BitMatrix, numbered,
-    products::Columns, store::Terms, subalgebra::Signatures,
+    BLOCK_ALIGNMENT, BasisElement, MATRIX_ENTRIES, NewGenerator, Resolution, bit_matrix::BitMatrix,
+    numbered, products::Columns, store::Terms, subalgebra::Signatures,
 };
-
-/// The entries the matrices of a [`Group`] may have together.
-const GROUP_ENTRIES: usize = 1 << 31;
 
 /// The part of the target of one weight and signature: the signature and its columns.
 type SignatureColumns = (u64, Vec<usize>);
@@ -146,7 +143,7 @@ impl Resolution {
             let elements = self.with_signature(s, t, by_signature, weight, *signature);
             group.elements.extend(elements);
             let width = group.width + columns.len().next_multiple_of(BLOCK_ALIGNMENT);
-            if !group.blocks.is_empty() && group.elements.len() * width > GROUP_ENTRIES {
+            if !group.blocks.is_empty() && group.elements.len() * width > MATRIX_ENTRIES {
                 group.elements.truncate(first);
                 break;
             }
