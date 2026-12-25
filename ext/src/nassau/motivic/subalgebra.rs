@@ -1,9 +1,8 @@
 //! The subalgebras of $A_C/\tau$ for Nassau's algorithm.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, ops::Range, sync::OnceLock};
 
 use algebra::milnor_algebra::PPart;
-use rustc_hash::FxHashMap;
 
 use super::operations::{Operations, xi_degree};
 
@@ -12,52 +11,50 @@ use super::operations::{Operations, xi_degree};
 /// `B` is dual to a quotient $E(\tau_0, \dots, \tau_n) \otimes
 /// \mathbb{F}_2[\xi_m] / \xi_m^{2^{h_m}}$. In the classical notation its basis consists of the
 /// $Sq(R)$ whose bits lie in a mask, and the signature of $Sq(R)$ is what the mask keeps of $R$.
+///
+/// There are hundreds of these, of which a resolution uses few, so the list of the operations by
+/// signature is made when it is first needed.
 pub(super) struct Subalgebra {
+    /// The masks of $r_1, r_2, \dots$.
+    masks: Vec<u32>,
     /// The slope of the vanishing line of `Ext` over `B`: the largest degree of a single bit.
     slope: i64,
     /// The largest degree of an operation in `B`.
     top_degree: i64,
     dimension: u64,
+    signatures: OnceLock<Signatures>,
+}
+
+/// The basis of $A_C$ sorted by the signatures of a [`Subalgebra`].
+pub(super) struct Signatures {
     /// The signatures that occur, as masked [`PPart::bits`], in order of degree.
-    pub(super) signatures: Vec<u64>,
-    /// Per degree, the basis elements of $A_C$ by weight and signature.
-    operations: Vec<FxHashMap<(i32, u64), Vec<u32>>>,
+    pub(super) all: Vec<u64>,
+    degrees: Vec<SortedBasis>,
+}
+
+/// The basis elements of one degree, sorted by weight, signature and index.
+struct SortedBasis {
+    /// The indices, which fit in a `u16` up to [`MAX_DEGREE`](super::MAX_DEGREE).
+    indices: Vec<u16>,
+    /// The signature of each run of elements that agree in weight and signature.
+    signatures: Vec<u64>,
+    /// Where each run starts in `indices`, and the end of the last.
+    starts: Vec<u32>,
+    /// The first run of each weight, and the number of runs.
+    weights: Vec<u32>,
 }
 
 impl Subalgebra {
-    /// All subalgebras that apply in some degree up to that of `operations`, in order of
-    /// dimension.
-    pub(super) fn all(operations: &Operations) -> Vec<Self> {
-        let mut masks = profiles(operations.max_degree());
+    /// All subalgebras that apply in some degree up to `max_degree`, in order of dimension.
+    pub(super) fn all(max_degree: i32) -> Vec<Self> {
+        let mut masks = profiles(max_degree);
         // The order among subalgebras of one dimension decides which of them is used.
         masks.sort_by_key(|m| m.iter().map(|x| x.count_ones()).sum::<u32>());
-        masks.iter().map(|m| Self::new(m, operations)).collect()
+        masks.into_iter().map(Self::new).collect()
     }
 
     /// The subalgebra with the given masks of $r_1, r_2, \dots$.
-    fn new(masks: &[u32], operations: &Operations) -> Self {
-        let mask = masks
-            .iter()
-            .enumerate()
-            .fold(0, |bits, (j, &m)| bits | u64::from(m) << PPart::shift(j));
-        let mut signatures = BTreeSet::new();
-        let by_signature = (0..=operations.max_degree())
-            .map(|d| {
-                let mut in_degree: FxHashMap<_, Vec<u32>> = FxHashMap::default();
-                for (i, r) in operations.basis(d).iter().enumerate() {
-                    let i = i as u32;
-                    let signature = r.bits() & mask;
-                    in_degree
-                        .entry((operations.weight(d, i), signature))
-                        .or_default()
-                        .push(i);
-                    let part = r.iter().zip(masks).enumerate();
-                    let degree: i32 = part.map(|(j, (e, &m))| (e & m) as i32 * xi_degree(j)).sum();
-                    signatures.insert((degree, signature));
-                }
-                in_degree
-            })
-            .collect();
+    fn new(masks: Vec<u32>) -> Self {
         Self {
             slope: masks
                 .iter()
@@ -66,10 +63,10 @@ impl Subalgebra {
                 .map(|(j, m)| i64::from(xi_degree(j)) << m.ilog2())
                 .max()
                 .unwrap_or(0),
-            top_degree: top_degree(masks),
-            dimension: 1 << mask.count_ones(),
-            signatures: signatures.into_iter().map(|(_, s)| s).collect(),
-            operations: by_signature,
+            top_degree: top_degree(&masks),
+            dimension: 1 << masks.iter().map(|m| m.count_ones()).sum::<u32>(),
+            signatures: OnceLock::new(),
+            masks,
         }
     }
 
@@ -83,19 +80,106 @@ impl Subalgebra {
             .0
     }
 
-    /// The operations of the given degree, weight and signature.
-    pub(super) fn with_signature(&self, degree: i32, weight: i32, signature: u64) -> &[u32] {
-        self.operations[degree as usize]
-            .get(&(weight, signature))
-            .map_or(&[], Vec::as_slice)
+    /// The signatures of `operations`, which must be the same in each call.
+    pub(super) fn signatures(&self, operations: &Operations) -> &Signatures {
+        self.signatures
+            .get_or_init(|| Signatures::new(&self.masks, operations))
+    }
+}
+
+impl Signatures {
+    fn new(masks: &[u32], operations: &Operations) -> Self {
+        let mask = masks
+            .iter()
+            .enumerate()
+            .fold(0, |bits, (j, &m)| bits | u64::from(m) << PPart::shift(j));
+        let mut all = BTreeSet::new();
+        let degrees = (0..=operations.max_degree())
+            .map(|d| {
+                let basis = operations.basis(d);
+                let sorted = SortedBasis::new(
+                    basis
+                        .iter()
+                        .zip(0..)
+                        .map(|(r, i)| (operations.weight(d, i), r.bits() & mask, i as u16))
+                        .collect(),
+                );
+                for &start in &sorted.starts[..sorted.signatures.len()] {
+                    let r = basis[usize::from(sorted.indices[start as usize])];
+                    let part = r.iter().zip(masks).enumerate();
+                    let degree: i32 = part.map(|(j, (e, &m))| (e & m) as i32 * xi_degree(j)).sum();
+                    all.insert((degree, r.bits() & mask));
+                }
+                sorted
+            })
+            .collect();
+        Self {
+            all: all.into_iter().map(|(_, signature)| signature).collect(),
+            degrees,
+        }
+    }
+
+    /// The operations of the given degree, weight and signature, in order.
+    pub(super) fn operations(&self, degree: i32, weight: i32, signature: u64) -> &[u16] {
+        let basis = &self.degrees[degree as usize];
+        let runs = basis.runs(weight);
+        match basis.signatures[runs.clone()].binary_search(&signature) {
+            Ok(i) => basis.run(runs.start + i),
+            Err(_) => &[],
+        }
     }
 
     /// The operations of the given degree and signature zero, by weight.
-    pub(super) fn zero_signature(&self, degree: i32) -> impl Iterator<Item = (i32, &[u32])> {
-        self.operations[degree as usize]
-            .iter()
-            .filter(|((_, signature), _)| *signature == 0)
-            .map(|((weight, _), list)| (*weight, list.as_slice()))
+    pub(super) fn zero_signature(&self, degree: i32) -> impl Iterator<Item = (i32, &[u16])> {
+        let basis = &self.degrees[degree as usize];
+        (0..basis.weights.len() as i32 - 1).filter_map(|weight| {
+            // Zero is the first signature, if it occurs.
+            let first = basis.runs(weight).next()?;
+            (basis.signatures[first] == 0).then(|| (weight, basis.run(first)))
+        })
+    }
+}
+
+impl SortedBasis {
+    /// Sort the given weights, signatures and indices.
+    fn new(mut elements: Vec<(i32, u64, u16)>) -> Self {
+        elements.sort_unstable();
+        let mut sorted = Self {
+            indices: elements.iter().map(|&(.., index)| index).collect(),
+            signatures: vec![],
+            starts: vec![],
+            weights: vec![],
+        };
+        let mut start = 0;
+        for run in elements.chunk_by(|x, y| (x.0, x.1) == (y.0, y.1)) {
+            let (weight, signature, _) = run[0];
+            let first = sorted.signatures.len() as u32;
+            let num_weights = sorted.weights.len().max(weight as usize + 1);
+            sorted.weights.resize(num_weights, first);
+            sorted.signatures.push(signature);
+            sorted.starts.push(start);
+            start += run.len() as u32;
+        }
+        sorted.starts.push(start);
+        sorted.weights.push(sorted.signatures.len() as u32);
+        sorted.signatures.shrink_to_fit();
+        sorted.starts.shrink_to_fit();
+        sorted
+    }
+
+    /// The runs of the given weight.
+    fn runs(&self, weight: i32) -> Range<usize> {
+        match usize::try_from(weight) {
+            Ok(w) if w + 1 < self.weights.len() => {
+                self.weights[w] as usize..self.weights[w + 1] as usize
+            }
+            _ => 0..0,
+        }
+    }
+
+    /// The indices in a run.
+    fn run(&self, i: usize) -> &[u16] {
+        &self.indices[self.starts[i] as usize..self.starts[i + 1] as usize]
     }
 }
 
@@ -167,16 +251,27 @@ mod tests {
     #[test]
     fn signatures_partition_the_basis() {
         let operations = Operations::new(40);
-        for b in Subalgebra::all(&operations) {
-            assert_eq!(b.signatures[0], 0);
+        for b in Subalgebra::all(operations.max_degree()) {
+            let signatures = b.signatures(&operations);
+            assert_eq!(signatures.all[0], 0);
             for d in 0..=operations.max_degree() {
-                let mut all: Vec<u32> = b.operations[d as usize]
-                    .values()
-                    .flatten()
-                    .copied()
-                    .collect();
-                all.sort();
-                assert!(all.into_iter().eq(0..operations.dimension(d) as u32));
+                let mut all: Vec<u16> = vec![];
+                // No operation has a weight larger than its degree.
+                for weight in -1..=d + 1 {
+                    let mut zero = signatures.zero_signature(d).filter(|x| x.0 == weight);
+                    let zero = zero.next().map_or(&[][..], |x| x.1);
+                    assert_eq!(signatures.operations(d, weight, 0), zero);
+                    for &signature in &signatures.all {
+                        let list = signatures.operations(d, weight, signature);
+                        assert!(list.is_sorted());
+                        for &i in list {
+                            assert_eq!(operations.weight(d, i.into()), weight);
+                        }
+                        all.extend(list);
+                    }
+                }
+                all.sort_unstable();
+                assert!(all.into_iter().eq(0..operations.dimension(d) as u16));
             }
         }
     }
@@ -185,11 +280,12 @@ mod tests {
     #[test]
     fn all_signatures_occur() {
         let operations = Operations::new(40);
-        for b in Subalgebra::all(&operations) {
-            assert_eq!(b.signatures.len() as u64, b.dimension);
-            let mask = b.signatures.iter().fold(0, |mask, s| mask | s);
+        for b in Subalgebra::all(operations.max_degree()) {
+            let signatures = &b.signatures(&operations).all;
+            assert_eq!(signatures.len() as u64, b.dimension);
+            let mask = signatures.iter().fold(0, |mask, s| mask | s);
             assert_eq!(b.dimension, 1 << mask.count_ones());
-            assert_eq!(b.signatures.last(), Some(&mask));
+            assert_eq!(signatures.last(), Some(&mask));
             let top = operations.basis(b.top_degree as i32);
             assert!(top.iter().any(|r| r.bits() == mask));
         }

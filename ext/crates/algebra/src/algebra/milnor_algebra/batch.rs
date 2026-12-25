@@ -320,8 +320,8 @@ pub(super) struct ProductArrays {
 }
 
 impl ProductArrays {
-    /// Append the products of all `parts`, in order.
-    fn concat(parts: &[&Self]) -> Self {
+    /// Append the products of all `parts`, in order. Each part is freed once it is copied.
+    fn concat(parts: Vec<Self>) -> Self {
         let n = parts.iter().map(|p| p.r.len()).sum();
         let mut all = Self {
             r: Vec::with_capacity(n),
@@ -332,14 +332,14 @@ impl ProductArrays {
             out_offset: Vec::with_capacity(n),
         };
         for part in parts {
-            all.r.extend(&part.r);
-            all.term_start.extend(&part.term_start);
-            all.term_count.extend(&part.term_count);
+            all.r.extend(part.r);
+            all.term_start.extend(part.term_start);
+            all.term_count.extend(part.term_count);
             let before = all.rows.len() as u32;
-            all.rows.extend(&part.rows);
+            all.rows.extend(part.rows);
             all.row_ends
-                .extend(part.row_ends.iter().map(|&end| before + end));
-            all.out_offset.extend(&part.out_offset);
+                .extend(part.row_ends.into_iter().map(|end| before + end));
+            all.out_offset.extend(part.out_offset);
         }
         all
     }
@@ -388,19 +388,23 @@ impl SharedProducts {
     }
 
     /// The products of all `parts`, which can be collected in parallel.
-    pub fn concat(parts: &[Self]) -> Self {
-        let by_width: Vec<ProductArrays> = (0..WIDTHS.count())
-            .into_maybe_par_iter()
-            .map(|w| {
-                ProductArrays::concat(&parts.iter().map(|p| &p.by_width[w]).collect::<Vec<_>>())
-            })
-            .collect();
-        Self {
-            by_width: by_width.try_into().expect("one group per walk width"),
-            max_degree: parts.iter().map(|p| p.max_degree).max().unwrap_or(0),
-            terms_end: parts.iter().map(|p| p.terms_end).max().unwrap_or(0),
-            rows_end: parts.iter().map(|p| p.rows_end).max().unwrap_or(0),
+    pub fn concat(parts: Vec<Self>) -> Self {
+        let mut all = Self::new();
+        let mut by_width: Vec<Vec<ProductArrays>> = WIDTHS.map(|_| vec![]).collect();
+        for part in parts {
+            all.max_degree = all.max_degree.max(part.max_degree);
+            all.terms_end = all.terms_end.max(part.terms_end);
+            all.rows_end = all.rows_end.max(part.rows_end);
+            for (group, arrays) in by_width.iter_mut().zip(part.by_width) {
+                group.push(arrays);
+            }
         }
+        let by_width: Vec<ProductArrays> = by_width
+            .into_maybe_par_iter()
+            .map(ProductArrays::concat)
+            .collect();
+        all.by_width = by_width.try_into().expect("one group per walk width");
+        all
     }
 
     /// The number of (product, term) pairs.
@@ -741,8 +745,8 @@ pub(super) mod tests {
             let want = cpu_multiply_batch(&algebra, num_cols, col_map, 16, &products);
             let got = cpu_multiply_shared(&algebra, num_cols, col_map, 16, &terms, &shared);
             assert_eq!(got, want);
-            let parts = [shared.clone(), SharedProducts::new(), shared.clone()];
-            let twice = SharedProducts::concat(&parts);
+            let parts = vec![shared.clone(), SharedProducts::new(), shared.clone()];
+            let twice = SharedProducts::concat(parts);
             assert_eq!(twice.num_terms(), 2 * shared.num_terms());
             let got = cpu_multiply_shared(&algebra, num_cols, col_map, 16, &terms, &twice);
             assert!(got.iter_rows().flatten().all(|&limb| limb == 0));

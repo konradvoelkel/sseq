@@ -295,7 +295,7 @@ fn read_generator(
     let start = file.stream_position()?;
     let damaged = || anyhow::anyhow!("the record at byte {start} is damaged");
     anyhow::ensure!(num_blocks <= num_targets, damaged());
-    let mut differential: Vec<Block> = vec![];
+    let mut differential: Vec<Block> = Vec::with_capacity(num_blocks as usize);
     for _ in 0..num_blocks {
         let (Some(target), Some(mod_tau), Some(multiples)) =
             (read_word(file)?, read_word(file)?, read_word(file)?)

@@ -26,7 +26,7 @@ use operations::Operations;
 use products::Columns;
 use progress::Progress;
 use store::{Generator, NewBlock, Store, Terms};
-use subalgebra::Subalgebra;
+use subalgebra::{Signatures, Subalgebra};
 pub use tables::{Ring, Tables};
 pub use yoneda::{ChainMap, MasseyProduct, Multiplier};
 
@@ -38,8 +38,13 @@ const BLOCK_ALIGNMENT: usize = u64::BITS as usize;
 /// file does.
 pub const MAX_DEGREE: i32 = 280;
 
-/// The weights whose blocks are computed in one matrix.
+/// The most weights whose blocks are computed in one matrix.
 const WEIGHTS_PER_MATRIX: usize = 8;
+
+/// The entries a matrix with several blocks on its diagonal may have.
+///
+/// All entries outside the blocks are zero, so without a bound most of the memory is wasted.
+const MATRIX_ENTRIES: usize = 1 << 31;
 
 /// A minimal resolution of $\mathbb{F}_2[\tau]$ over the C-motivic Steenrod algebra $A_C$.
 ///
@@ -154,7 +159,7 @@ impl Resolution {
         }
         let operations = Operations::new(max_degree);
         Ok(Self {
-            subalgebras: Subalgebra::all(&operations),
+            subalgebras: Subalgebra::all(max_degree),
             operations,
             generators,
             store,
@@ -284,7 +289,7 @@ impl Resolution {
                 previous = Some(differential);
                 new
             };
-            self.lift(s, t, &self.subalgebras[position], &mut new);
+            self.lift(s, t, self.signatures(position), &mut new);
             for generator in new {
                 let generator = self.store_generator(s, t, generator)?;
                 self.generators[s].push(generator);
@@ -388,23 +393,34 @@ impl Resolution {
             .iter()
             .map(|(&weight, columns)| (weight, BitMatrix::new(0, columns.len())))
             .collect();
-        for group in rows.iter().collect::<Vec<_>>().chunks(WEIGHTS_PER_MATRIX) {
+        let mut rows = rows.iter().peekable();
+        while rows.peek().is_some() {
             let mut map = vec![COL_MAP_DROP; dimension];
             let mut elements = vec![];
             let mut width = 0;
             // The weight, first row, number of rows and first column of each block.
             let mut blocks = vec![];
-            for &(&weight, rows) in group {
+            while let Some(&(&weight, elements_of_weight)) = rows.peek() {
+                let num_rows = elements_of_weight.len();
                 let Some(columns) = columns.get(&weight) else {
-                    matrices.insert(weight, BitMatrix::new(rows.len(), 0));
+                    matrices.insert(weight, BitMatrix::new(num_rows, 0));
+                    rows.next();
                     continue;
                 };
-                blocks.push((weight, elements.len(), rows.len(), width));
+                let next_width = width + columns.len().next_multiple_of(BLOCK_ALIGNMENT);
+                let entries = (elements.len() + num_rows) * next_width;
+                if blocks.len() == WEIGHTS_PER_MATRIX
+                    || (!blocks.is_empty() && entries > MATRIX_ENTRIES)
+                {
+                    break;
+                }
+                blocks.push((weight, elements.len(), num_rows, width));
                 for (j, &column) in columns.iter().enumerate() {
                     map[column] = (width + j) as u32;
                 }
-                width += columns.len().next_multiple_of(BLOCK_ALIGNMENT);
-                elements.extend(rows);
+                width = next_width;
+                elements.extend(elements_of_weight);
+                rows.next();
             }
             let columns = Columns {
                 offsets: &offsets,
@@ -446,14 +462,15 @@ impl Resolution {
         subalgebra: usize,
         mut f: impl FnMut(i32, BasisElement),
     ) {
+        let signatures = self.signatures(subalgebra);
         for (i, generator) in self.generators_through(s, t) {
             let degree = t - generator.degree;
-            for (weight, list) in self.subalgebras[subalgebra].zero_signature(degree) {
+            for (weight, list) in signatures.zero_signature(degree) {
                 for &index in list {
                     let element = BasisElement {
                         generator: i,
                         degree,
-                        index,
+                        index: index.into(),
                     };
                     f(weight + generator.weight, element);
                 }
@@ -466,19 +483,24 @@ impl Resolution {
         &self,
         s: usize,
         t: i32,
-        subalgebra: &Subalgebra,
+        signatures: &Signatures,
         weight: i32,
         signature: u64,
     ) -> impl Iterator<Item = BasisElement> {
         self.generators_through(s, t).flat_map(move |(i, g)| {
             let degree = t - g.degree;
-            let list = subalgebra.with_signature(degree, weight - g.weight, signature);
+            let list = signatures.operations(degree, weight - g.weight, signature);
             list.iter().map(move |&index| BasisElement {
                 generator: i,
                 degree,
-                index,
+                index: index.into(),
             })
         })
+    }
+
+    /// The operations by the signatures of the subalgebra at the given position.
+    fn signatures(&self, subalgebra: usize) -> &Signatures {
+        self.subalgebras[subalgebra].signatures(&self.operations)
     }
 
     /// The generators of $C_s$ of degree at most `t`, with their positions.
